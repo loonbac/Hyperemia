@@ -25,7 +25,6 @@
           sha256 = "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a";
         };
         dontUnpack = true;
-        nativeBuildInputs = [ pkgs.patchelf ];
         installPhase = ''
           runHook preInstall
           mkdir -p $out/bin $out/share/blood
@@ -40,6 +39,15 @@
           platforms = [ "x86_64-linux" ];
         };
       };
+
+      # Blood's release binary expects /lib64/ld-linux-x86-64.so.2 and fingerprints itself by
+      # that interpreter path; patching the binary (patchelf/autoPatchelfHook) changes the
+      # fingerprint and the compiler then rejects its bundled K2 std-store manifest.
+      # In the Nix build sandbox /lib64 does not exist, so bind a glibc there with proot
+      # without modifying the binary.
+      bloodRunner = pkgs: pkgs.writeShellScriptBin "blood" ''
+        exec ${pkgs.proot}/bin/proot -b ${pkgs.glibc}/lib:/lib64 ${bloodCompiler pkgs}/share/blood/blood "$@"
+      '';
     in
     {
       packages = forAllSystems (pkgs: {
@@ -47,16 +55,22 @@
           pname = "hyperemia";
           version = "0.1.0";
           src = ./.;
-          cargoHash = lib.fakeHash;
-          nativeBuildInputs = [ (bloodCompiler pkgs) pkgs.pkg-config pkgs.patchelf ];
+          cargoHash = "sha256-HkmvYpDmRsdtcGXdAuN6amkGt4jMi8VPdmls5i9+8A4=";
+          nativeBuildInputs = [ (bloodRunner pkgs) pkgs.pkg-config pkgs.patchelf pkgs.clang pkgs.lld pkgs.binutils ];
           buildInputs = with pkgs; [ wayland vulkan-loader libxkbcommon ];
           # build.rs runs the Blood compiler to produce the cdylib it links.
-          BLOOD_BIN = "${bloodCompiler pkgs}/bin/blood";
+          BLOOD_BIN = "${bloodRunner pkgs}/bin/blood";
+          BLOOD_CC = "${pkgs.clang}/bin/clang";
           postInstall = ''
             mkdir -p $out/lib
-            install -Dm755 target/release/build/hyperemia-*/out/libhyperemia_blood.so \
-              $out/lib/libhyperemia_blood.so
-            patchelf --set-rpath "$out/lib:${lib.makeLibraryPath [ pkgs.wayland pkgs.vulkan-loader ]}" \
+            so="$(find . -name libhyperemia_blood.so | head -n1)"
+            if [ -z "$so" ]; then
+              echo "libhyperemia_blood.so not found; target tree:" >&2
+              find . -maxdepth 6 >&2
+              exit 1
+            fi
+            install -Dm755 "$so" $out/lib/libhyperemia_blood.so
+            patchelf --set-rpath "$out/lib:${lib.makeLibraryPath [ pkgs.wayland pkgs.vulkan-loader pkgs.libxkbcommon ]}" \
               $out/bin/hyperemia
           '';
           meta = {
@@ -87,7 +101,12 @@
             wayland
             vulkan-loader
             libxkbcommon
-            (bloodCompiler pkgs)
+            (bloodRunner pkgs)
+            proot
+            glibc
+            clang
+            lld
+            binutils
           ];
         };
       });
