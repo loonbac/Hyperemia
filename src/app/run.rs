@@ -14,7 +14,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CLIENT_VERBS: [&str; 8] = ["set", "next", "prev", "list-effects", "status", "pause", "resume", "duration"];
 
@@ -209,21 +209,41 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
 
     let mut host = WaylandHost::connect()?;
     host.create_layer_surfaces()?;
-    // Collect initial configure sizes.
-    for _ in 0..50 {
+    // Wait for every layer surface to get its initial configure (and ack) by
+    // actually reading the Wayland socket, bounded to ~2s.
+    let configure_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
         host.queue.dispatch_pending(&mut host.state).map_err(|e| e.to_string())?;
         host.connection.flush().map_err(|e| e.to_string())?;
-        if host.state.outputs.iter().any(|o| o.dirty_size) { break; }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        host.queue.dispatch_pending(&mut host.state).map_err(|e| e.to_string())?;
+        if host.all_outputs_configured() { break; }
+        let now = Instant::now();
+        if now >= configure_deadline { break; }
+        let wait_ms = configure_deadline.saturating_duration_since(now).as_millis().min(200) as i32;
+        let wayland_fd = host.connection.backend().poll_fd().as_raw_fd();
+        match host.queue.prepare_read() {
+            Some(guard) => {
+                let mut pfd = libc::pollfd { fd: wayland_fd, events: libc::POLLIN, revents: 0 };
+                let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if rc > 0 && pfd.revents & libc::POLLIN != 0 {
+                    let _ = guard.read();
+                } else {
+                    drop(guard);
+                }
+            }
+            None => std::thread::sleep(Duration::from_millis(wait_ms.max(1) as u64)),
+        }
     }
 
     let mut renderer = Renderer::new()?;
     let display_ptr = host.display_ptr();
+    // Only attach surfaces that completed configure+ack with a real size;
+    // never fake a 1920x1080 size on an unconfigured layer surface.
     for (idx, slot) in host.state.outputs.iter_mut().enumerate() {
-        let (w, h) = if slot.configured_size == (0, 0) { (1920, 1080) } else { slot.configured_size };
-        if let Some(sp) = WaylandHost::surface_ptr(slot) {
-            renderer.attach_surface(idx, display_ptr, sp, w, h)?;
+        if WaylandHost::is_slot_ready(slot) {
+            let (w, h) = slot.configured_size;
+            if let Some(sp) = WaylandHost::surface_ptr(slot) {
+                renderer.attach_surface(idx, display_ptr, sp, w, h)?;
+            }
         }
         slot.dirty_size = false;
     }
@@ -289,8 +309,8 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         let mut resized = false;
         for (idx, slot) in host.state.outputs.iter_mut().enumerate() {
             if slot.dirty_size {
-                let (w, h) = slot.configured_size;
-                if (w, h) != (0, 0) {
+                if WaylandHost::is_slot_ready(slot) {
+                    let (w, h) = slot.configured_size;
                     if let Some(sp) = WaylandHost::surface_ptr(slot) {
                         renderer.attach_surface(idx, display_ptr, sp, w, h)?;
                         resized = true;

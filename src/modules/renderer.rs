@@ -23,6 +23,8 @@ struct Slot {
     surface: wgpu::Surface<'static>,
     width: u32,
     height: u32,
+    format: Option<wgpu::TextureFormat>,
+    alpha_mode: wgpu::CompositeAlphaMode,
     uniform_buffer: wgpu::Buffer,
     bind_group: Option<wgpu::BindGroup>,
 }
@@ -129,6 +131,8 @@ impl Renderer {
             self.slots.push(Slot {
                 surface: self.make_surface(display_ptr, surface_ptr)?,
                 width: 0, height: 0,
+                format: None,
+                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
                 uniform_buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("hyperemia-uniform"), size: std::mem::size_of::<Uniforms>() as u64,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
@@ -139,12 +143,14 @@ impl Renderer {
         }
         let w = width.max(1);
         let h = height.max(1);
-        let s = &mut self.slots[slot];
-        if s.width != w || s.height != h {
-            let caps = s.surface.get_capabilities(&self.adapter);
-            let format = caps.formats.iter().copied().find(|f| *f == wgpu::TextureFormat::Bgra8UnormSrgb)
-                .or_else(|| caps.formats.iter().copied().find(|f| f.is_srgb()))
-                .unwrap_or(caps.formats[0]);
+        if self.slots[slot].width != w || self.slots[slot].height != h {
+            let (format, alpha_mode) = {
+                let caps = self.slots[slot].surface.get_capabilities(&self.adapter);
+                let format = caps.formats.iter().copied().find(|f| *f == wgpu::TextureFormat::Bgra8UnormSrgb)
+                    .or_else(|| caps.formats.iter().copied().find(|f| f.is_srgb()))
+                    .unwrap_or(caps.formats[0]);
+                (format, caps.alpha_modes[0])
+            };
             if self.pipeline.is_none() {
                 self.pipeline = Some(self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("hyperemia-render"),
@@ -158,11 +164,14 @@ impl Renderer {
                     cache: None,
                 }));
             }
+            let s = &mut self.slots[slot];
+            s.format = Some(format);
+            s.alpha_mode = alpha_mode;
             s.surface.configure(&self.device, &wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format, width: w, height: h,
                 present_mode: wgpu::PresentMode::Fifo,
-                alpha_mode: caps.alpha_modes[0],
+                alpha_mode,
                 view_formats: vec![],
                 desired_maximum_frame_latency: 2,
             });
@@ -171,6 +180,21 @@ impl Renderer {
             s.bind_group = None;
         }
         Ok(())
+    }
+
+    fn reconfigure_surface(&mut self, idx: usize) {
+        let Some(format) = self.slots[idx].format else { return };
+        let alpha_mode = self.slots[idx].alpha_mode;
+        let (w, h) = (self.slots[idx].width, self.slots[idx].height);
+        if w == 0 || h == 0 { return; }
+        self.slots[idx].surface.configure(&self.device, &wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format, width: w, height: h,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        });
     }
 
     fn make_surface(&self, display_ptr: usize, surface_ptr: usize) -> Result<wgpu::Surface<'static>, String> {
@@ -226,15 +250,25 @@ impl Renderer {
         );
         for idx in 0..self.slots.len() {
             self.ensure_bind_group(idx);
-            let Some(bind_group) = &self.slots[idx].bind_group else { continue };
-            let (w, h, buf) = (self.slots[idx].width, self.slots[idx].height, &self.slots[idx].uniform_buffer);
+            let (w, h) = (self.slots[idx].width, self.slots[idx].height);
             if w == 0 || h == 0 { continue; }
-            self.queue.write_buffer(buf, 0, bytemuck_bytes(&Uniforms {
+            if self.slots[idx].bind_group.is_none() { continue; }
+            self.queue.write_buffer(&self.slots[idx].uniform_buffer, 0, bytemuck_bytes(&Uniforms {
                 progress, effect, hex_rings: 6.0, _pad: 0,
                 out_size: [w as f32, h as f32], a_size, b_size, _pad2: [0.0, 0.0],
             }));
             let frame = match self.slots[idx].surface.get_current_texture() {
                 Ok(f) => f,
+                Err(wgpu::SurfaceError::Outdated) | Err(wgpu::SurfaceError::Lost) => {
+                    // The Wayland surface was resized/outdated (or the compositor
+                    // released the swapchain): recreate the swapchain and retry
+                    // once so the transition keeps advancing.
+                    self.reconfigure_surface(idx);
+                    match self.slots[idx].surface.get_current_texture() {
+                        Ok(f) => f,
+                        Err(_) => continue,
+                    }
+                }
                 Err(_) => continue,
             };
             let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -248,7 +282,7 @@ impl Renderer {
                     occlusion_query_set: None,
                 });
                 pass.set_pipeline(self.pipeline.as_ref().unwrap());
-                pass.set_bind_group(0, bind_group, &[]);
+                pass.set_bind_group(0, self.slots[idx].bind_group.as_ref().unwrap(), &[]);
                 pass.draw(0..3, 0..1);
             }
             self.queue.submit(Some(encoder.finish()));

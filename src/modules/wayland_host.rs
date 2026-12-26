@@ -18,12 +18,13 @@ pub struct OutputSlot {
     pub surface: Option<WlSurface>,
     pub layer_surface: Option<ZwlrLayerSurfaceV1>,
     pub configured_size: (u32, u32),
+    pub configured: bool,
     pub dirty_size: bool,
 }
 
 impl OutputSlot {
     fn new(output: WlOutput) -> Self {
-        OutputSlot { name: String::new(), output: Some(output), surface: None, layer_surface: None, configured_size: (0, 0), dirty_size: false }
+        OutputSlot { name: String::new(), output: Some(output), surface: None, layer_surface: None, configured_size: (0, 0), configured: false, dirty_size: false }
     }
 }
 
@@ -82,11 +83,14 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for HostState {
             ZwlrLayerSurfaceV1Event::Configure { serial, width, height } => {
                 layer.ack_configure(serial);
                 state.outputs[idx].configured_size = (width, height);
+                state.outputs[idx].configured = true;
                 state.outputs[idx].dirty_size = true;
             }
             ZwlrLayerSurfaceV1Event::Closed => {
                 state.outputs[idx].layer_surface = None;
                 state.outputs[idx].surface = None;
+                state.outputs[idx].configured = false;
+                state.outputs[idx].configured_size = (0, 0);
                 state.outputs[idx].dirty_size = true;
             }
             _ => {}
@@ -140,8 +144,15 @@ impl WaylandHost {
             surface.commit();
             slot.surface = Some(surface);
             slot.layer_surface = Some(layer_surface);
+            slot.configured = false;
+            slot.configured_size = (0, 0);
         }
         Ok(())
+    }
+
+    /// True once the layer surface got its initial configure+ack and has a real size.
+    pub fn is_slot_ready(slot: &OutputSlot) -> bool {
+        slot.configured && slot.configured_size != (0, 0) && WaylandHost::surface_ptr(slot).is_some()
     }
 
     pub fn display_ptr(&self) -> usize {
@@ -150,5 +161,9 @@ impl WaylandHost {
 
     pub fn surface_ptr(slot: &OutputSlot) -> Option<usize> {
         slot.surface.as_ref().map(|s| s.id().as_ptr() as usize)
+    }
+
+    pub fn all_outputs_configured(&self) -> bool {
+        self.state.outputs.iter().all(|o| o.configured && o.configured_size != (0, 0))
     }
 }
