@@ -1,0 +1,57 @@
+namespace hyperemia.state
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Idle, Transitioning }
+
+@derive(Copy, Eq, Show)
+pub enum Event { SetImage, TickFinished, Pause, Resume }
+
+@derive(Copy, Eq, Show)
+pub struct DaemonState {
+    mode: Mode,
+    effect: hyperemia.effects.Effect,
+    duration_ms: u64,
+    paused: bool,
+    pause_count: u64,
+}
+
+pub fn DaemonState.new(effect: hyperemia.effects.Effect, duration_ms: u64) -> DaemonState {
+    DaemonState { mode: Mode.Idle, effect: effect, duration_ms: duration_ms, paused: false, pause_count: 0u64 }
+}
+
+/// The single transition function: (state, event) -> new state.
+pub fn DaemonState.apply(mut s: DaemonState, ev: Event) -> DaemonState {
+    match ev {
+        Event.SetImage => { s.mode = Mode.Transitioning }
+        Event.TickFinished => {
+            if s.mode is Mode.Transitioning { s.mode = Mode.Idle }
+        }
+        Event.Pause => {
+            s.pause_count = s.pause_count + 1u64
+            s.paused = true
+        }
+        Event.Resume => {
+            if s.pause_count > 0u64 {
+                s.pause_count = s.pause_count - 1u64
+            }
+            if s.pause_count == 0u64 { s.paused = false }
+        }
+    }
+    s
+}
+
+pub fn DaemonState.should_render(s: DaemonState) -> bool {
+    if s.paused { return false }
+    s.mode is Mode.Transitioning
+}
+
+pub fn next_index(current: u64, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    (current + 1u64) % count
+}
+
+pub fn prev_index(current: u64, count: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    if current == 0u64 { return count - 1u64 }
+    current - 1u64
+}

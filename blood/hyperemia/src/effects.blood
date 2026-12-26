@@ -1,0 +1,43 @@
+namespace hyperemia.effects
+
+@derive(Copy, Eq, Show)
+pub enum Effect { Fade, Wipe, Disc, Grow, Stripes, Wave, Honeycomb }
+
+pub fn Effect.id(e: Effect) -> u32 {
+    match e {
+        Effect.Fade => 0u32,
+        Effect.Wipe => 1u32,
+        Effect.Disc => 2u32,
+        Effect.Grow => 3u32,
+        Effect.Stripes => 4u32,
+        Effect.Wave => 5u32,
+        Effect.Honeycomb => 6u32,
+    }
+}
+
+pub fn Effect.name(e: Effect) -> str {
+    match e {
+        Effect.Fade => "fade",
+        Effect.Wipe => "wipe",
+        Effect.Disc => "disc",
+        Effect.Grow => "grow",
+        Effect.Stripes => "stripes",
+        Effect.Wave => "wave",
+        Effect.Honeycomb => "honeycomb",
+    }
+}
+
+pub fn from_name(name: str) -> Option<Effect> {
+    if name == "fade" { return Option.Some(Effect.Fade) }
+    if name == "wipe" { return Option.Some(Effect.Wipe) }
+    if name == "disc" { return Option.Some(Effect.Disc) }
+    if name == "grow" { return Option.Some(Effect.Grow) }
+    if name == "stripes" { return Option.Some(Effect.Stripes) }
+    if name == "wave" { return Option.Some(Effect.Wave) }
+    if name == "honeycomb" { return Option.Some(Effect.Honeycomb) }
+    Option.None
+}
+
+pub fn is_random(name: str) -> bool { name == "random" }
+
+pub fn count() -> u32 { 7u32 }

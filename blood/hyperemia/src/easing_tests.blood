@@ -1,0 +1,19 @@
+namespace hyperemia.easing
+
+test "progress clamps to [0,1] and zero duration finishes" {
+    assert progress(0u64, 2000u64) == 0.0f32
+    assert progress(1000u64, 2000u64) == 0.5f32
+    assert progress(5000u64, 2000u64) == 1.0f32
+    assert progress(10u64, 0u64) == 1.0f32
+}
+
+test "easing endpoints and monotonic mid" {
+    assert ease_out_cubic(0.0f32) == 0.0f32
+    assert ease_out_cubic(1.0f32) == 1.0f32
+    assert ease_out_cubic(-1.0f32) == 0.0f32
+    assert ease_out_cubic(2.0f32) == 1.0f32
+    assert ease_out_cubic(0.5f32) > 0.5f32
+    assert ease_in_out(0.0f32) == 0.0f32
+    assert ease_in_out(1.0f32) == 1.0f32
+    assert eased_progress(2000u64, 2000u64) == 1.0f32
+}

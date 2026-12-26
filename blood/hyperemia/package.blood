@@ -1,0 +1,17 @@
+Package {
+    name: "hyperemia"
+    ffi: Ffi {
+        symbols: [
+            "hyperemia_eased_progress",
+            "hyperemia_effect_id_from_name",
+            "hyperemia_effect_count",
+            "hyperemia_hex_distance",
+            "hyperemia_hex_threshold",
+            "hyperemia_next_mode",
+            "hyperemia_next_pause_count",
+            "hyperemia_should_render",
+            "hyperemia_next_index",
+            "hyperemia_prev_index",
+        ]
+    }
+}

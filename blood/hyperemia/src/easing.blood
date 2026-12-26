@@ -1,0 +1,28 @@
+namespace hyperemia.easing
+
+pub fn clamp01(x: f32) -> f32 {
+    if x < 0.0f32 { return 0.0f32 }
+    if x > 1.0f32 { return 1.0f32 }
+    x
+}
+
+pub fn progress(elapsed_ms: u64, duration_ms: u64) -> f32 {
+    if duration_ms == 0u64 { return 1.0f32 }
+    clamp01(elapsed_ms.to_f32() / duration_ms.to_f32())
+}
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0f32 - clamp01(t)
+    1.0f32 - u * u * u
+}
+
+pub fn ease_in_out(t: f32) -> f32 {
+    let t = clamp01(t)
+    if t < 0.5f32 { return 2.0f32 * t * t }
+    let u = -2.0f32 * t + 2.0f32
+    1.0f32 - (u * u) / 2.0f32
+}
+
+pub fn eased_progress(elapsed_ms: u64, duration_ms: u64) -> f32 {
+    ease_out_cubic(progress(elapsed_ms, duration_ms))
+}

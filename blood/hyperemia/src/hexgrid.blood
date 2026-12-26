@@ -1,0 +1,26 @@
+namespace hyperemia.hexgrid
+
+priv fn abs_i64(x: i64) -> i64 {
+    if x < 0i64 { return -x }
+    x
+}
+
+/// Axial (q, r) cube distance between two cells.
+pub fn distance(aq: i64, ar: i64, bq: i64, br: i64) -> i64 {
+    let dq = aq - bq
+    let dr = ar - br
+    let ds = -dq - dr
+    (abs_i64(dq) + abs_i64(dr) + abs_i64(ds)) / 2i64
+}
+
+/// Reveal order for the honeycomb insignia: ring distance from the origin
+/// cell normalized by the outer ring. 0 at the center, 1 at the edge.
+pub fn threshold(q: i64, r: i64, rings: u64) -> f32 {
+    if rings == 0u64 { return 1.0f32 }
+    let d = distance(q, r, 0i64, 0i64).to_f32() / rings.to_f32()
+    hyperemia.easing.clamp01(d)
+}
+
+pub fn revealed(q: i64, r: i64, rings: u64, progress01: f32) -> bool {
+    threshold(q, r, rings) <= hyperemia.easing.clamp01(progress01)
+}

@@ -1,0 +1,70 @@
+namespace hyperemia.export
+
+/// C ABI bridge for the Rust host. Scalars only: the host owns surfaces,
+/// textures and sockets; Blood owns easing, hex math, effect ids and the
+/// explicit state machine above.
+@export("hyperemia_eased_progress")
+pub fn eased_progress(elapsed_ms: u64, duration_ms: u64) -> f32 {
+    hyperemia.easing.eased_progress(elapsed_ms, duration_ms)
+}
+
+@export("hyperemia_effect_id_from_name")
+pub fn effect_id_from_name(name: [u8]) -> i32 {
+    let s = std.bytes.to_str(name) ?? ""
+    match hyperemia.effects.from_name(s) {
+        Option.Some(e) => e.id().to_i32(),
+        Option.None => -1i32,
+    }
+}
+
+@export("hyperemia_effect_count")
+pub fn effect_count() -> u32 { hyperemia.effects.count() }
+
+@export("hyperemia_hex_distance")
+pub fn hex_distance(aq: i64, ar: i64, bq: i64, br: i64) -> i64 {
+    hyperemia.hexgrid.distance(aq, ar, bq, br)
+}
+
+@export("hyperemia_hex_threshold")
+pub fn hex_threshold(q: i64, r: i64, rings: u64) -> f32 {
+    hyperemia.hexgrid.threshold(q, r, rings)
+}
+
+@export("hyperemia_next_mode")
+pub fn next_mode(mode: u32, event: u32) -> u32 {
+    let m = if mode == 1u32 { hyperemia.state.Mode.Transitioning } else { hyperemia.state.Mode.Idle }
+    let ev = event_of(event)
+    let s = hyperemia.state.DaemonState { mode: m, effect: hyperemia.effects.Effect.Fade, duration_ms: 0u64, paused: false, pause_count: 0u64 }
+    let out = s.apply(ev)
+    if out.mode is hyperemia.state.Mode.Transitioning { return 1u32 }
+    0u32
+}
+
+@export("hyperemia_next_pause_count")
+pub fn next_pause_count(count: u64, event: u32) -> u64 {
+    let s = hyperemia.state.DaemonState { mode: hyperemia.state.Mode.Idle, effect: hyperemia.effects.Effect.Fade, duration_ms: 0u64, paused: count > 0u64, pause_count: count }
+    s.apply(event_of(event)).pause_count
+}
+
+@export("hyperemia_should_render")
+pub fn should_render(mode: u32, pause_count: u64) -> bool {
+    if pause_count > 0u64 { return false }
+    mode == 1u32
+}
+
+@export("hyperemia_next_index")
+pub fn next_index(current: u64, count: u64) -> u64 {
+    hyperemia.state.next_index(current, count)
+}
+
+@export("hyperemia_prev_index")
+pub fn prev_index(current: u64, count: u64) -> u64 {
+    hyperemia.state.prev_index(current, count)
+}
+
+priv fn event_of(event: u32) -> hyperemia.state.Event {
+    if event == 0u32 { return hyperemia.state.Event.SetImage }
+    if event == 1u32 { return hyperemia.state.Event.TickFinished }
+    if event == 2u32 { return hyperemia.state.Event.Pause }
+    hyperemia.state.Event.Resume
+}

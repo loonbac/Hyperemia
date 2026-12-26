@@ -1,0 +1,271 @@
+//! wgpu host: one device, one surface per output, two texture slots
+//! (outgoing / incoming). Idle means no renders happen at all.
+
+use crate::modules::decode_image::DecodedImage;
+use std::ffi::c_void;
+
+pub const EFFECT_FADE: u32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Uniforms {
+    progress: f32,
+    effect: u32,
+    hex_rings: f32,
+    _pad: u32,
+    out_size: [f32; 2],
+    a_size: [f32; 2],
+    b_size: [f32; 2],
+    _pad2: [f32; 2],
+}
+
+struct Slot {
+    surface: wgpu::Surface<'static>,
+    width: u32,
+    height: u32,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: Option<wgpu::BindGroup>,
+}
+
+struct TextureSlot {
+    texture: wgpu::Texture,
+    width: u32,
+    height: u32,
+}
+
+pub struct Renderer {
+    instance: wgpu::Instance,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter: wgpu::Adapter,
+    pipeline: Option<wgpu::RenderPipeline>,
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    sampler: wgpu::Sampler,
+    slots: Vec<Slot>,
+    surfaces_raw: Vec<(usize, usize)>, // (display_ptr, surface_ptr) per slot index
+    tex_a: Option<TextureSlot>,
+    tex_b: Option<TextureSlot>,
+    texture_layout: wgpu::BindGroupLayout,
+}
+
+fn make_texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &DecodedImage) -> wgpu::Texture {
+    let size = wgpu::Extent3d { width: img.width.max(1), height: img.height.max(1), depth_or_array_layers: 1 };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hyperemia-image"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::ImageCopyTexture { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        &img.rgba,
+        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(img.width.max(1) * 4), rows_per_image: Some(img.height.max(1)) },
+        size,
+    );
+    texture
+}
+
+impl Renderer {
+    pub fn new() -> Result<Renderer, String> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .ok_or("no wgpu adapter found")?;
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("hyperemia"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .map_err(|e| format!("wgpu device: {e}"))?;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hyperemia-effects"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("shader.wgsl"))),
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hyperemia-textures"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hyperemia-pipeline"),
+            bind_group_layouts: &[&texture_layout],
+            push_constant_ranges: &[],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hyperemia-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Ok(Renderer {
+            instance, device, queue, adapter, pipeline: None, shader, pipeline_layout, sampler,
+            slots: Vec::new(), surfaces_raw: Vec::new(),
+            tex_a: None, tex_b: None, texture_layout,
+        })
+    }
+
+    pub fn attach_surface(&mut self, slot: usize, display_ptr: usize, surface_ptr: usize, width: u32, height: u32) -> Result<(), String> {
+        while self.slots.len() <= slot {
+            self.slots.push(Slot {
+                surface: self.make_surface(display_ptr, surface_ptr)?,
+                width: 0, height: 0,
+                uniform_buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("hyperemia-uniform"), size: std::mem::size_of::<Uniforms>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+                }),
+                bind_group: None,
+            });
+            self.surfaces_raw.push((display_ptr, surface_ptr));
+        }
+        let w = width.max(1);
+        let h = height.max(1);
+        let s = &mut self.slots[slot];
+        if s.width != w || s.height != h {
+            let caps = s.surface.get_capabilities(&self.adapter);
+            let format = caps.formats.iter().copied().find(|f| *f == wgpu::TextureFormat::Bgra8UnormSrgb)
+                .or_else(|| caps.formats.iter().copied().find(|f| f.is_srgb()))
+                .unwrap_or(caps.formats[0]);
+            if self.pipeline.is_none() {
+                self.pipeline = Some(self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("hyperemia-render"),
+                    layout: Some(&self.pipeline_layout),
+                    vertex: wgpu::VertexState { module: &self.shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+                    fragment: Some(wgpu::FragmentState { module: &self.shader, entry_point: Some("fs"), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })], compilation_options: Default::default() }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview: None,
+                    cache: None,
+                }));
+            }
+            s.surface.configure(&self.device, &wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format, width: w, height: h,
+                present_mode: wgpu::PresentMode::Fifo,
+                alpha_mode: caps.alpha_modes[0],
+                view_formats: vec![],
+                desired_maximum_frame_latency: 2,
+            });
+            s.width = w;
+            s.height = h;
+            s.bind_group = None;
+        }
+        Ok(())
+    }
+
+    fn make_surface(&self, display_ptr: usize, surface_ptr: usize) -> Result<wgpu::Surface<'static>, String> {
+        use raw_window_handle::{RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
+        let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(std::ptr::NonNull::new(display_ptr as *mut c_void).unwrap()));
+        let window = RawWindowHandle::Wayland(WaylandWindowHandle::new(std::ptr::NonNull::new(surface_ptr as *mut c_void).unwrap()));
+        // SAFETY: display_ptr/surface_ptr come from live WaylandHost objects that
+        // outlive Renderer slots; in run_daemon host is declared before renderer,
+        // so renderer (and its wgpu surfaces) drops first.
+        unsafe {
+            self.instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: display, raw_window_handle: window })
+                .map_err(|e| format!("wgpu surface: {e}"))
+        }
+    }
+
+    pub fn set_images(&mut self, a: Option<&DecodedImage>, b: Option<&DecodedImage>) {
+        self.tex_a = a.map(|img| {
+            let texture = make_texture(&self.device, &self.queue, img);
+            TextureSlot { texture, width: img.width.max(1), height: img.height.max(1) }
+        });
+        self.tex_b = b.map(|img| {
+            let texture = make_texture(&self.device, &self.queue, img);
+            TextureSlot { texture, width: img.width.max(1), height: img.height.max(1) }
+        });
+        for slot in &mut self.slots { slot.bind_group = None; }
+    }
+
+    fn ensure_bind_group(&mut self, slot_idx: usize) {
+        if self.slots[slot_idx].bind_group.is_some() { return; }
+        let (Some(a), Some(b)) = (&self.tex_a, &self.tex_b) else { return };
+        let uniform_buffer = &self.slots[slot_idx].uniform_buffer;
+        let a_view = a.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let b_view = b.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hyperemia-frame"),
+            layout: &self.texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&a_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&b_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        self.slots[slot_idx].bind_group = Some(bg);
+    }
+
+    pub fn render_all(&mut self, progress: f32, effect: u32) {
+        if self.tex_a.is_none() || self.tex_b.is_none() || self.pipeline.is_none() { return; }
+        let (a_size, b_size) = (
+            [self.tex_a.as_ref().unwrap().width as f32, self.tex_a.as_ref().unwrap().height as f32],
+            [self.tex_b.as_ref().unwrap().width as f32, self.tex_b.as_ref().unwrap().height as f32],
+        );
+        for idx in 0..self.slots.len() {
+            self.ensure_bind_group(idx);
+            let Some(bind_group) = &self.slots[idx].bind_group else { continue };
+            let (w, h, buf) = (self.slots[idx].width, self.slots[idx].height, &self.slots[idx].uniform_buffer);
+            if w == 0 || h == 0 { continue; }
+            self.queue.write_buffer(buf, 0, bytemuck_bytes(&Uniforms {
+                progress, effect, hex_rings: 6.0, _pad: 0,
+                out_size: [w as f32, h as f32], a_size, b_size, _pad2: [0.0, 0.0],
+            }));
+            let frame = match self.slots[idx].surface.get_current_texture() {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("hyperemia-frame") });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("hyperemia-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(self.pipeline.as_ref().unwrap());
+                pass.set_bind_group(0, bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            self.queue.submit(Some(encoder.finish()));
+            frame.present();
+        }
+    }
+}
+
+fn bytemuck_bytes(u: &Uniforms) -> &[u8] {
+    // SAFETY: Uniforms is repr(C) plain data with no padding (asserted in tests).
+    unsafe { std::slice::from_raw_parts(u as *const Uniforms as *const u8, std::mem::size_of::<Uniforms>()) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn uniforms_are_48_bytes_no_padding() {
+        assert_eq!(std::mem::size_of::<super::Uniforms>(), 48);
+    }
+}

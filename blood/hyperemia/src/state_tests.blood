@@ -1,0 +1,41 @@
+namespace hyperemia.state
+
+test "set starts, tick finishes, tick on idle is a no-op" {
+    let s0 = DaemonState.new(hyperemia.effects.Effect.Fade, 1800u64)
+    assert s0.mode is Mode.Idle
+    assert !s0.should_render()
+    let s1 = s0.apply(Event.SetImage)
+    assert s1.mode is Mode.Transitioning
+    assert s1.should_render()
+    let s2 = s1.apply(Event.TickFinished)
+    assert s2.mode is Mode.Idle
+    let s3 = s2.apply(Event.TickFinished)
+    assert s3.mode is Mode.Idle
+}
+
+test "pause reasons stack and resume only unpauses at zero" {
+    let s0 = DaemonState.new(hyperemia.effects.Effect.Wave, 1500u64)
+    let s0 = s0.apply(Event.SetImage)
+    let s1 = s0.apply(Event.Pause)
+    let s1 = s1.apply(Event.Pause)
+    assert s1.paused
+    assert !s1.should_render()
+    let s2 = s1.apply(Event.Resume)
+    assert s2.paused
+    assert s2.pause_count == 1u64
+    let s3 = s2.apply(Event.Resume)
+    assert !s3.paused
+    assert s3.should_render()
+    let s4 = s3.apply(Event.Resume)
+    assert !s4.paused
+    assert s4.pause_count == 0u64
+}
+
+test "next and prev wrap around the playlist" {
+    assert next_index(0u64, 3u64) == 1u64
+    assert next_index(2u64, 3u64) == 0u64
+    assert prev_index(0u64, 3u64) == 2u64
+    assert prev_index(2u64, 3u64) == 1u64
+    assert next_index(5u64, 0u64) == 0u64
+    assert prev_index(5u64, 0u64) == 0u64
+}

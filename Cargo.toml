@@ -1,0 +1,20 @@
+[package]
+name = "hyperemia"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "hyperemia"
+path = "src/main.rs"
+
+[dependencies]
+wgpu = "24"
+wayland-client = { version = "0.31", default-features = false, features = ["system"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = "0.2"
+pollster = "0.3"
+raw-window-handle = "0.6"
+
+[profile.release]
+lto = "thin"
