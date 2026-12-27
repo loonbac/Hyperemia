@@ -23,6 +23,115 @@ pub fn ease_in_out(t: f32) -> f32 {
     1.0f32 - (u * u) / 2.0f32
 }
 
+// awww v0.12.1 easing (client/src/cli.rs:625 default transition-bezier
+// ".54,0,.34,.99") solved the same way as
+// daemon/src/animations/keyframe/functions/dynamic_functions.rs:
+// sample table of 20, Newton 4 iterations when slope >= 0.001, otherwise
+// binary subdivision precision 1e-7 max 10 iterations. All arithmetic in f32
+// so the numeric behavior matches awww closely.
+
+const SAMPLE_TABLE_SIZE: u64 = 20u64
+const NEWTON_ITERATIONS: u64 = 4u64
+const NEWTON_MIN_SLOPE: f32 = 0.001f32
+const SUBDIVISION_PRECISION: f32 = 0.0000001f32
+const SUBDIVISION_MAX_ITERATIONS: u64 = 10u64
+
+priv fn bezier_a(x1: f32, x2: f32) -> f32 {
+    1.0f32 - 3.0f32 * x2 + 3.0f32 * x1
+}
+
+priv fn bezier_b(x1: f32, x2: f32) -> f32 {
+    3.0f32 * x2 - 6.0f32 * x1
+}
+
+priv fn bezier_c(x1: f32) -> f32 {
+    3.0f32 * x1
+}
+
+priv fn bezier_at(t: f32, x1: f32, x2: f32) -> f32 {
+    ((bezier_a(x1, x2) * t + bezier_b(x1, x2)) * t + bezier_c(x1)) * t
+}
+
+priv fn bezier_slope(t: f32, x1: f32, x2: f32) -> f32 {
+    3.0f32 * bezier_a(x1, x2) * t * t + 2.0f32 * bezier_b(x1, x2) * t + bezier_c(x1)
+}
+
+/// Sample table entry i of awww's BezierCurve::from: bezier_at(i * 20, x1, x2).
+/// (awww computes `i as f32 * SAMPLE_TABLE_SIZE as f32`; keeping the same
+/// expression keeps the solver's guesses numerically identical.)
+priv fn sample_at(i: u64, x1: f32, x2: f32) -> f32 {
+    bezier_at(i.to_f32() * SAMPLE_TABLE_SIZE.to_f32(), x1, x2)
+}
+
+priv fn newton_raphson(x: f32, guess: f32, x1: f32, x2: f32) -> f32 {
+    let g = guess
+    let i = 0
+    while i < NEWTON_ITERATIONS {
+        let current_slope = bezier_slope(g, x1, x2)
+        if current_slope == 0.0f32 { break }
+        let current_x = bezier_at(g, x1, x2) - x
+        g -= current_x / current_slope
+        i += 1
+    }
+    g
+}
+
+priv fn binary_subdivide(x: f32, lo: f32, hi: f32, x1: f32, x2: f32) -> f32 {
+    let a = lo
+    let b = hi
+    let current_x = 0.0f32
+    let current_t = 0.0f32
+    let i = 0
+    let has_run_once = false
+    while !has_run_once || (current_x.abs() > SUBDIVISION_PRECISION && i + 1u64 < SUBDIVISION_MAX_ITERATIONS) {
+        has_run_once = true
+        current_t = a + (b - a) / 2.0f32
+        current_x = bezier_at(current_t, x1, x2) - x
+        if current_x > 0.0f32 {
+            b = current_t
+        } else {
+            a = current_t
+        }
+        i += 1
+    }
+    current_t
+}
+
+priv fn t_for_x(x: f32, x1: f32, x2: f32) -> f32 {
+    let interval_start = 0.0f32
+    let current_sample: u64 = 1u64
+    let last_sample: u64 = SAMPLE_TABLE_SIZE - 1u64
+    let sample_step_size = 1.0f32 / (SAMPLE_TABLE_SIZE.to_f32() - 1.0f32)
+
+    while current_sample != last_sample && sample_at(current_sample, x1, x2) <= x {
+        interval_start += sample_step_size
+        current_sample += 1u64
+    }
+    let sample_index = current_sample - 1u64
+
+    let s0 = sample_at(sample_index, x1, x2)
+    let s1 = sample_at(sample_index + 1u64, x1, x2)
+    let dist = (x - s0) / (s1 - s0)
+    let guess_for_t = interval_start + dist * sample_step_size
+    let initial_slope = bezier_slope(guess_for_t, x1, x2)
+    if initial_slope >= NEWTON_MIN_SLOPE {
+        return newton_raphson(x, guess_for_t, x1, x2)
+    }
+    if initial_slope == 0.0f32 {
+        return guess_for_t
+    }
+    binary_subdivide(x, interval_start, interval_start + sample_step_size, x1, x2)
+}
+
+/// CSS cubic-bezier easing y(x) with control points (x1, y1), (x2, y2).
+/// Endpoints are exact (0 at 0, 1 at 1); otherwise y = at(t_for_x(x), y1, y2).
+pub fn bezier_y(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    if x == 0.0f32 { return 0.0f32 }
+    if x == 1.0f32 { return 1.0f32 }
+    bezier_at(t_for_x(x, x1, x2), y1, y2)
+}
+
+/// Hyperemia transition progress: awww default bezier (0.54, 0.0, 0.34, 0.99).
 pub fn eased_progress(elapsed_ms: u64, duration_ms: u64) -> f32 {
-    ease_out_cubic(progress(elapsed_ms, duration_ms))
+    bezier_y(progress(elapsed_ms, duration_ms), 0.54f32, 0.0f32, 0.34f32, 0.99f32)
 }

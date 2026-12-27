@@ -6,17 +6,35 @@ use std::ffi::c_void;
 
 pub const EFFECT_FADE: u32 = 0;
 
+/// Per-frame shader parameters. Geometry matches awww v0.12.1 transitions:
+/// angle_deg/wave_scale drive wipe+wave, center drives grow+outer.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderParams {
+    pub progress: f32,
+    pub effect: u32,
+    pub angle_deg: f32,
+    pub wave_scale: [f32; 2],
+    pub center: [f32; 2],
+}
+
+impl RenderParams {
+    pub fn static_frame() -> Self {
+        RenderParams { progress: 1.0, effect: EFFECT_FADE, angle_deg: 45.0, wave_scale: [20.0, 20.0], center: [0.5, 0.5] }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Uniforms {
     progress: f32,
     effect: u32,
     hex_rings: f32,
-    _pad: u32,
+    angle_deg: f32,
     out_size: [f32; 2],
     a_size: [f32; 2],
     b_size: [f32; 2],
-    _pad2: [f32; 2],
+    wave_scale: [f32; 2],
+    center: [f32; 2],
 }
 
 struct Slot {
@@ -36,7 +54,7 @@ struct Slot {
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderReport {
-    /// Slots that acquired a texture and submitted a present.
+    /// Slots that acquired a texture and presented a frame (presented count).
     pub frames: u32,
     /// Slots skipped because `get_current_texture` returned Timeout.
     pub skipped_timeout: u32,
@@ -298,7 +316,7 @@ impl Renderer {
         self.slots[slot_idx].bind_group = Some(bg);
     }
 
-    pub fn render_all(&mut self, progress: f32, effect: u32) -> RenderReport {
+    pub fn render_all(&mut self, params: RenderParams) -> RenderReport {
         let mut report = RenderReport::default();
         if self.tex_a.is_none() || self.tex_b.is_none() || self.pipeline.is_none() { return report; }
         let (a_size, b_size) = (
@@ -311,8 +329,8 @@ impl Renderer {
             if w == 0 || h == 0 { continue; }
             if self.slots[idx].bind_group.is_none() { continue; }
             self.queue.write_buffer(&self.slots[idx].uniform_buffer, 0, bytemuck_bytes(&Uniforms {
-                progress, effect, hex_rings: 6.0, _pad: 0,
-                out_size: [w as f32, h as f32], a_size, b_size, _pad2: [0.0, 0.0],
+                progress: params.progress, effect: params.effect, hex_rings: 6.0, angle_deg: params.angle_deg,
+                out_size: [w as f32, h as f32], a_size, b_size, wave_scale: params.wave_scale, center: params.center,
             }));
             let frame = match self.slots[idx].surface.get_current_texture() {
                 Ok(f) => f,
@@ -374,8 +392,8 @@ fn bytemuck_bytes(u: &Uniforms) -> &[u8] {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn uniforms_are_48_bytes_no_padding() {
-        assert_eq!(std::mem::size_of::<super::Uniforms>(), 48);
+    fn uniforms_are_56_bytes_no_padding() {
+        assert_eq!(std::mem::size_of::<super::Uniforms>(), 56);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 namespace hyperemia.effects
 
 @derive(Copy, Eq, Show)
-pub enum Effect { Fade, Wipe, Disc, Grow, Stripes, Wave, Honeycomb }
+pub enum Effect { Fade, Wipe, Disc, Grow, Stripes, Wave, Honeycomb, None, Simple, Outer }
 
 pub fn Effect.id(e: Effect) -> u32 {
     match e {
@@ -12,6 +12,9 @@ pub fn Effect.id(e: Effect) -> u32 {
         Effect.Stripes => 4u32,
         Effect.Wave => 5u32,
         Effect.Honeycomb => 6u32,
+        Effect.None => 7u32,
+        Effect.Simple => 8u32,
+        Effect.Outer => 9u32,
     }
 }
 
@@ -24,6 +27,9 @@ pub fn Effect.name(e: Effect) -> str {
         Effect.Stripes => "stripes",
         Effect.Wave => "wave",
         Effect.Honeycomb => "honeycomb",
+        Effect.None => "none",
+        Effect.Simple => "simple",
+        Effect.Outer => "outer",
     }
 }
 
@@ -35,9 +41,12 @@ pub fn from_name(name: str) -> Option<Effect> {
     if name == "stripes" { return Option.Some(Effect.Stripes) }
     if name == "wave" { return Option.Some(Effect.Wave) }
     if name == "honeycomb" { return Option.Some(Effect.Honeycomb) }
+    if name == "none" { return Option.Some(Effect.None) }
+    if name == "simple" { return Option.Some(Effect.Simple) }
+    if name == "outer" { return Option.Some(Effect.Outer) }
     Option.None
 }
 
 pub fn is_random(name: str) -> bool { name == "random" }
 
-pub fn count() -> u32 { 7u32 }
+pub fn count() -> u32 { 10u32 }

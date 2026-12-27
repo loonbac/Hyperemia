@@ -99,9 +99,12 @@ mod tests {
     fn effect_names_map_to_blood_ids() {
         assert_eq!(effect_id_from_name("fade"), Some(0));
         assert_eq!(effect_id_from_name("honeycomb"), Some(6));
+        assert_eq!(effect_id_from_name("none"), Some(7));
+        assert_eq!(effect_id_from_name("simple"), Some(8));
+        assert_eq!(effect_id_from_name("outer"), Some(9));
         assert_eq!(effect_id_from_name("random"), None);
         assert_eq!(effect_id_from_name("zoom"), None);
-        assert_eq!(effect_count(), 7);
+        assert_eq!(effect_count(), 10);
     }
 
     #[test]

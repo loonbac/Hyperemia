@@ -4,6 +4,10 @@
 
 use crate::modules::blood_ffi;
 
+/// awww v0.12.1 transition aliases (client/src/imgproc.rs:634-671):
+/// wipes with fixed angles and grow/outer shorthands.
+pub const EFFECT_ALIASES: [&str; 6] = ["left", "right", "top", "bottom", "center", "any"];
+
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Set { path: String, effect: Option<String> },
@@ -14,7 +18,11 @@ pub enum Command {
     Pause { reason: String },
     Resume { reason: String },
     Duration { ms: u64 },
+    Fps { fps: u32 },
 }
+
+pub const MIN_FPS: u32 = 1;
+pub const MAX_FPS: u32 = 240;
 
 pub fn parse_command(line: &str) -> Result<Command, String> {
     let mut parts = line.split_whitespace();
@@ -24,7 +32,10 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             let path = parts.next().ok_or("set requires an image path")?.to_string();
             let effect = parts.next().map(|s| s.to_string());
             if let Some(e) = &effect {
-                if e != "random" && blood_ffi::effect_id_from_name(e).is_none() {
+                let known = e == "random"
+                    || EFFECT_ALIASES.contains(&e.as_str())
+                    || blood_ffi::effect_id_from_name(e).is_some();
+                if !known {
                     return Err(format!("unknown effect: {e}"));
                 }
             }
@@ -42,12 +53,20 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             if ms == 0 { return Err("duration must be > 0".into()); }
             Ok(Command::Duration { ms })
         }
+        "fps" => {
+            let raw = parts.next().ok_or("fps requires a value")?;
+            let fps: u32 = raw.parse().map_err(|_| format!("invalid fps: {raw}"))?;
+            if fps < MIN_FPS || fps > MAX_FPS {
+                return Err(format!("fps must be between {MIN_FPS} and {MAX_FPS}"));
+            }
+            Ok(Command::Fps { fps })
+        }
         _ => Err(format!("unknown command: {verb}")),
     }
 }
 
 pub fn effect_names() -> Vec<&'static str> {
-    vec!["fade", "wipe", "disc", "grow", "stripes", "wave", "honeycomb"]
+    vec!["fade", "wipe", "disc", "grow", "stripes", "wave", "honeycomb", "none", "simple", "outer"]
 }
 
 #[cfg(test)]
@@ -67,7 +86,28 @@ mod tests {
         assert_eq!(parse_command("pause lock").unwrap(), Command::Pause { reason: "lock".into() });
         assert_eq!(parse_command("resume lock").unwrap(), Command::Resume { reason: "lock".into() });
         assert_eq!(parse_command("duration 1500").unwrap(), Command::Duration { ms: 1500 });
+        assert_eq!(parse_command("fps 30").unwrap(), Command::Fps { fps: 30 });
+        assert_eq!(parse_command("fps 240").unwrap(), Command::Fps { fps: 240 });
+        assert_eq!(parse_command("fps 1").unwrap(), Command::Fps { fps: 1 });
         assert_eq!(effect_names().len(), blood_ffi::effect_count() as usize);
+        assert_eq!(effect_names().len(), 10);
+        assert!(effect_names().contains(&"none"));
+        assert!(effect_names().contains(&"simple"));
+        assert!(effect_names().contains(&"outer"));
+        let mut listed = effect_names();
+        listed.push("random");
+        assert_eq!(listed.len(), 11);
+    }
+
+    #[test]
+    fn parses_awww_aliases_as_set_effects() {
+        for alias in ["left", "right", "top", "bottom", "center", "any", "random"] {
+            let line = format!("set /tmp/a.png {alias}");
+            assert_eq!(
+                parse_command(&line).unwrap(),
+                Command::Set { path: "/tmp/a.png".into(), effect: Some(alias.into()) }
+            );
+        }
     }
 
     #[test]
@@ -77,6 +117,10 @@ mod tests {
         assert!(parse_command("set /tmp/a.png zoom").is_err());
         assert!(parse_command("duration 0").is_err());
         assert!(parse_command("duration soon").is_err());
+        assert!(parse_command("fps").is_err());
+        assert!(parse_command("fps 0").is_err());
+        assert!(parse_command("fps 241").is_err());
+        assert!(parse_command("fps fast").is_err());
         assert!(parse_command("explode").is_err());
     }
 }

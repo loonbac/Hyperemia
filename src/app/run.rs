@@ -3,9 +3,9 @@
 
 use crate::modules::blood_ffi;
 use crate::modules::decode_image::{load_rgba, DecodedImage};
-use crate::modules::ipc::{effect_names, parse_command, Command};
+use crate::modules::ipc::{effect_names, parse_command, Command, EFFECT_ALIASES, MAX_FPS, MIN_FPS};
 use crate::modules::playlist::Playlist;
-use crate::modules::renderer::{Renderer, EFFECT_FADE};
+use crate::modules::renderer::{RenderParams, RenderReport, Renderer, EFFECT_FADE};
 use crate::modules::wayland_host::WaylandHost;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -16,11 +16,13 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CLIENT_VERBS: [&str; 8] = ["set", "next", "prev", "list-effects", "status", "pause", "resume", "duration"];
+const CLIENT_VERBS: [&str; 9] = ["set", "next", "prev", "list-effects", "status", "pause", "resume", "duration", "fps"];
 
-/// Cap transition rendering to ~125 fps (8ms) so progress is sampled smoothly
-/// at display rate instead of bursting whenever poll returns early.
-const FRAME_INTERVAL: Duration = Duration::from_millis(8);
+/// awww v0.12.1 defaults: 3s transition, 30 fps.
+const DEFAULT_DURATION_MS: u64 = 3000;
+const DEFAULT_FPS: u32 = 30;
+
+const EFFECT_NONE: u32 = 7;
 
 struct FrameLog {
     debug: bool,
@@ -36,7 +38,7 @@ impl FrameLog {
     fn new(debug: bool) -> Self {
         FrameLog { debug, last: Instant::now(), frames: 0, skipped_timeout: 0, skipped_outdated: 0, skipped_other: 0, reconfigures: 0 }
     }
-    fn add(&mut self, report: crate::modules::renderer::RenderReport) {
+    fn add(&mut self, report: RenderReport) {
         if !self.debug { return; }
         self.frames += report.frames as u64;
         self.skipped_timeout += report.skipped_timeout as u64;
@@ -74,13 +76,26 @@ fn black_image() -> DecodedImage {
     DecodedImage { width: 1, height: 1, rgba: vec![0, 0, 0, 255], path: String::new() }
 }
 
+/// Deterministic-per-nanosecond pseudo random fraction in [0,1) for the
+/// awww `random`/`any` choices (nanos-based like the previous pick).
+fn nanos_fraction(salt: u64) -> f32 {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let mixed = nanos.wrapping_mul(6364136223846793005).wrapping_add(salt);
+    let bits = (mixed >> 40) as u32; // 24 high bits
+    bits as f32 / (1u32 << 24) as f32
+}
+
 struct Daemon {
     mode: u32,
     pause_count: u64,
     pause_reasons: BTreeSet<String>,
     effect_id: u32,
     effect_name: String,
+    effect_angle_deg: f32,
+    wave_scale: [f32; 2],
+    center: [f32; 2],
     duration_ms: u64,
+    fps: u32,
     current: DecodedImage,
     incoming: Option<DecodedImage>,
     playlist: Playlist,
@@ -96,32 +111,106 @@ impl Daemon {
         }
     }
 
-    fn pick_effect(&self, requested: &Option<String>) -> (u32, String) {
+    fn frame_interval(&self) -> Duration {
+        Duration::from_micros(1_000_000 / self.fps.max(1) as u64)
+    }
+
+    /// Resolve an effect token following awww v0.12.1 (client/src/imgproc.rs):
+    /// aliases left/right/top/bottom -> wipe with angle 180/0/90/270,
+    /// center -> grow at (0.5,0.5), any -> coin flip grow/outer at random pos,
+    /// random -> fade/wave/outer/grow with random angle, wave and position,
+    /// wipe -> angle 45 wave (0,0), wave -> angle 45 wave (20,20).
+    fn resolve_effect(&mut self, requested: &Option<String>) -> (u32, String) {
         match requested {
             None => (self.effect_id, self.effect_name.clone()),
-            Some(name) if name == "random" => {
-                let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-                let id = (nanos % blood_ffi::effect_count() as u64) as u32;
-                let name = effect_names().get(id as usize).copied().unwrap_or("fade").to_string();
-                (id, name)
-            }
-            Some(name) => {
-                let id = blood_ffi::effect_id_from_name(name).unwrap_or(EFFECT_FADE);
-                (id, name.clone())
-            }
+            Some(name) => match name.as_str() {
+                "left" => self.set_forced("wipe", 180.0, [0.0, 0.0]),
+                "right" => self.set_forced("wipe", 0.0, [0.0, 0.0]),
+                "top" => self.set_forced("wipe", 90.0, [0.0, 0.0]),
+                "bottom" => self.set_forced("wipe", 270.0, [0.0, 0.0]),
+                "center" => {
+                    self.effect_angle_deg = 45.0;
+                    self.wave_scale = [20.0, 20.0];
+                    self.center = [0.5, 0.5];
+                    self.set_plain("grow")
+                }
+                "any" => {
+                    self.center = [nanos_fraction(1), nanos_fraction(2)];
+                    self.effect_angle_deg = 45.0;
+                    self.wave_scale = [20.0, 20.0];
+                    let coin = nanos_fraction(3) < 0.5;
+                    self.set_plain(if coin { "grow" } else { "outer" })
+                }
+                "random" => {
+                    self.center = [nanos_fraction(11), nanos_fraction(12)];
+                    self.effect_angle_deg = nanos_fraction(13) * 360.0;
+                    self.wave_scale = [nanos_fraction(14) * 100.0, nanos_fraction(15) * 100.0];
+                    let choice = (nanos_fraction(16) * 4.0) as u32;
+                    let name = match choice {
+                        0 => "fade",
+                        1 => "wave",
+                        2 => "outer",
+                        _ => "grow",
+                    };
+                    self.set_plain(name)
+                }
+                "wipe" => self.set_forced("wipe", 45.0, [0.0, 0.0]),
+                "wave" => self.set_forced("wave", 45.0, [20.0, 20.0]),
+                other => {
+                    // Plain effect names keep the current angle/wave/center.
+                    let id = blood_ffi::effect_id_from_name(other).unwrap_or(EFFECT_FADE);
+                    if id != self.effect_id || self.effect_name != other {
+                        self.effect_id = id;
+                        self.effect_name = other.to_string();
+                    }
+                    (id, other.to_string())
+                }
+            },
+        }
+    }
+
+    fn set_forced(&mut self, name: &str, angle: f32, wave: [f32; 2]) -> (u32, String) {
+        self.effect_angle_deg = angle;
+        self.wave_scale = wave;
+        self.set_plain(name)
+    }
+
+    fn set_plain(&mut self, name: &str) -> (u32, String) {
+        let id = blood_ffi::effect_id_from_name(name).unwrap_or(EFFECT_FADE);
+        self.effect_id = id;
+        self.effect_name = name.to_string();
+        (id, name.to_string())
+    }
+
+    fn render_params(&self, progress: f32, effect: u32) -> RenderParams {
+        RenderParams {
+            progress,
+            effect,
+            angle_deg: self.effect_angle_deg,
+            wave_scale: self.wave_scale,
+            center: self.center,
         }
     }
 
     fn set_image(&mut self, path: &Path, effect: &Option<String>) -> Result<String, String> {
         let decoded = load_rgba(path)?;
-        let (id, name) = self.pick_effect(effect);
+        let (id, name) = self.resolve_effect(effect);
         self.effect_id = id;
         self.effect_name = name;
+        self.playlist.select(path);
+        if id == EFFECT_NONE {
+            // awww None: instant copy, done immediately, no transition frames.
+            self.current = decoded;
+            self.incoming = None;
+            self.mode = blood_ffi::MODE_IDLE;
+            self.frozen_elapsed_ms = 0;
+            self.started = None;
+            return Ok(format!("ok set {} effect=none", path.display()));
+        }
         self.incoming = Some(decoded);
         self.mode = blood_ffi::next_mode(self.mode, blood_ffi::EVENT_SET_IMAGE);
         self.frozen_elapsed_ms = 0;
         self.started = if self.pause_reasons.is_empty() { Some(Instant::now()) } else { None };
-        self.playlist.select(path);
         Ok(format!("ok set {} effect={}", path.display(), self.effect_name))
     }
 }
@@ -169,12 +258,13 @@ fn handle_command(daemon: &mut Daemon, cmd: Command) -> String {
         Command::Status => {
             let paused = if daemon.pause_reasons.is_empty() { "none".to_string() } else { daemon.pause_reasons.iter().cloned().collect::<Vec<_>>().join(",") };
             format!(
-                "ok mode={} effect={} image={} duration_ms={} paused={} outputs_playlist={}",
+                "ok mode={} effect={} image={} duration_ms={} paused={} fps={} outputs_playlist={}",
                 if daemon.mode == blood_ffi::MODE_TRANSITIONING { "transitioning" } else { "idle" },
                 daemon.effect_name,
                 daemon.current.path,
                 daemon.duration_ms,
                 paused,
+                daemon.fps,
                 daemon.playlist.files.len(),
             )
         }
@@ -199,6 +289,10 @@ fn handle_command(daemon: &mut Daemon, cmd: Command) -> String {
             daemon.duration_ms = ms;
             format!("ok duration_ms={ms}")
         }
+        Command::Fps { fps } => {
+            daemon.fps = fps;
+            format!("ok fps={fps}")
+        }
     }
 }
 
@@ -214,15 +308,27 @@ pub fn main() -> i32 {
 
     let mut image_arg: Option<PathBuf> = None;
     let mut effect_arg: Option<String> = None;
-    let mut duration_ms: u64 = 1800;
+    let mut duration_ms: u64 = DEFAULT_DURATION_MS;
+    let mut fps: u32 = DEFAULT_FPS;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--image" => { i += 1; image_arg = args.get(i).map(PathBuf::from); }
             "--effect" => { i += 1; effect_arg = args.get(i).cloned(); }
             "--duration-ms" => { i += 1; duration_ms = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(duration_ms); }
+            "--fps" => {
+                i += 1;
+                let raw = args.get(i).cloned().unwrap_or_default();
+                match raw.parse::<u32>() {
+                    Ok(v) if v >= MIN_FPS && v <= MAX_FPS => fps = v,
+                    _ => {
+                        eprintln!("error: invalid --fps value {raw} (expected {MIN_FPS}..{MAX_FPS})");
+                        return 2;
+                    }
+                }
+            }
             "--help" | "-h" => {
-                println!("hyperemia [--image PATH] [--effect NAME] [--duration-ms MS]\nclient: hyperemia set <img> [effect] | next | prev | list-effects | status | pause [reason] | resume [reason] | duration <ms>");
+                println!("hyperemia [--image PATH] [--effect NAME] [--duration-ms MS] [--fps N (1..240, default 30)]\nclient: hyperemia set <img> [effect] | next | prev | list-effects | status | pause [reason] | resume [reason] | duration <ms> | fps <n>");
                 return 0;
             }
             other => { eprintln!("error: unknown argument {other}"); return 2; }
@@ -230,7 +336,7 @@ pub fn main() -> i32 {
         i += 1;
     }
 
-    if let Err(e) = run_daemon(socket, image_arg, effect_arg, duration_ms) {
+    if let Err(e) = run_daemon(socket, image_arg, effect_arg, duration_ms, fps) {
         eprintln!("error: {e}");
         1
     } else {
@@ -238,7 +344,7 @@ pub fn main() -> i32 {
     }
 }
 
-fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<String>, duration_ms: u64) -> Result<(), String> {
+fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<String>, duration_ms: u64, fps: u32) -> Result<(), String> {
     if socket.exists() {
         let _ = std::fs::remove_file(&socket);
     }
@@ -300,31 +406,63 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         mode: blood_ffi::MODE_IDLE,
         pause_count: 0,
         pause_reasons: BTreeSet::new(),
-        effect_id: blood_ffi::effect_id_from_name(effect_arg.as_deref().unwrap_or("fade")).unwrap_or(EFFECT_FADE),
-        effect_name: effect_arg.clone().unwrap_or_else(|| "fade".into()),
+        effect_id: EFFECT_FADE,
+        effect_name: "fade".into(),
+        effect_angle_deg: 45.0,
+        wave_scale: [20.0, 20.0],
+        center: [0.5, 0.5],
         duration_ms,
+        fps,
         current: initial,
         incoming: None,
         playlist,
         started: None,
         frozen_elapsed_ms: 0,
     };
+    if let Some(name) = &effect_arg {
+        if name == "random" || EFFECT_ALIASES.contains(&name.as_str()) {
+            // Resolve aliases/random once at startup without touching images.
+            let _ = daemon.resolve_effect(&Some(name.clone()));
+        } else {
+            let id = blood_ffi::effect_id_from_name(name).unwrap_or(EFFECT_FADE);
+            daemon.effect_id = id;
+            daemon.effect_name = name.clone();
+        }
+    }
     renderer.set_images(Some(&daemon.current), Some(&daemon.current));
-    renderer.render_all(1.0, EFFECT_FADE);
+    // Initial static frame must land before going idle; retry the final
+    // present until the swapchain reports at least one presented frame.
+    {
+        let mut pending = true;
+        let mut tries = 0;
+        while pending && tries < 120 {
+            let report = renderer.render_all(RenderParams::static_frame());
+            if report.frames > 0 { pending = false; }
+            tries += 1;
+            if pending { std::thread::sleep(Duration::from_millis(5)); }
+        }
+    }
 
     let listener_fd = listener.as_raw_fd();
     let debug = std::env::var("HYPEREMIA_DEBUG").ok().as_deref() == Some("1");
     let mut frame_log = FrameLog::new(debug);
     let mut clients: Vec<(UnixStream, String)> = Vec::new();
     let mut next_frame_due = Instant::now();
+    // Final landing: once a transition completes, keep re-rendering the
+    // final frame until the renderer reports at least one presented frame.
+    let mut pending_final: bool = false;
 
     loop {
         let transitioning = daemon.mode == blood_ffi::MODE_TRANSITIONING;
         let render_active = blood_ffi::should_render(daemon.mode, daemon.pause_count);
-        let timeout_ms: i32 = if transitioning && render_active {
+        let frame_interval = daemon.frame_interval();
+        let timeout_ms: i32 = if pending_final {
+            0
+        } else if transitioning && render_active {
             let now = Instant::now();
             if next_frame_due > now {
-                next_frame_due.saturating_duration_since(now).as_millis().min(8) as i32
+                let wait = next_frame_due.saturating_duration_since(now);
+                wait.as_millis().max(if wait.subsec_millis() > 0 || wait.as_micros() % 1000 > 0 { 1 } else { 0 }) as i32
             } else {
                 0
             }
@@ -410,7 +548,12 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
                     let needs_render = matches!(cmd, Command::Set { .. } | Command::Next | Command::Prev);
                     let r = handle_command(&mut daemon, cmd);
                     if needs_render {
-                        if let Some(incoming) = &daemon.incoming {
+                        if daemon.effect_id == EFFECT_NONE && daemon.incoming.is_none() {
+                            // Instant swap: current already is the new image.
+                            let current_clone = DecodedImage { width: daemon.current.width, height: daemon.current.height, rgba: daemon.current.rgba.clone(), path: daemon.current.path.clone() };
+                            renderer.set_images(Some(&current_clone), Some(&current_clone));
+                            pending_final = true;
+                        } else if let Some(incoming) = &daemon.incoming {
                             let current_clone = DecodedImage { width: daemon.current.width, height: daemon.current.height, rgba: daemon.current.rgba.clone(), path: daemon.current.path.clone() };
                             renderer.set_images(Some(&current_clone), Some(incoming));
                         }
@@ -430,12 +573,24 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         }
         clients = kept;
 
-        // Transition tick / static render (paced to display rate).
+        if pending_final {
+            let report = renderer.render_all(RenderParams::static_frame());
+            frame_log.add(report);
+            if report.frames > 0 {
+                pending_final = false;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Keep polling IPC responsive even while the final frame waits.
+            continue;
+        }
+
+        // Transition tick / static render (paced to display rate = fps).
         if daemon.mode == blood_ffi::MODE_TRANSITIONING {
             if blood_ffi::should_render(daemon.mode, daemon.pause_count) {
                 let now = Instant::now();
                 if now >= next_frame_due {
-                    next_frame_due = now + FRAME_INTERVAL;
+                    next_frame_due = now + frame_interval;
                     let elapsed = daemon.elapsed_ms();
                     if elapsed >= daemon.duration_ms {
                         daemon.mode = blood_ffi::next_mode(daemon.mode, blood_ffi::EVENT_TICK_FINISHED);
@@ -445,18 +600,22 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
                         daemon.frozen_elapsed_ms = 0;
                         daemon.started = None;
                         renderer.set_images(Some(&daemon.current), Some(&daemon.current));
-                        let report = renderer.render_all(1.0, EFFECT_FADE);
+                        // Final landing: keep pending until a frame is presented.
+                        let report = renderer.render_all(RenderParams::static_frame());
                         frame_log.add(report);
+                        pending_final = report.frames == 0;
                     } else {
                         let progress = blood_ffi::eased_progress(elapsed, daemon.duration_ms);
-                        let report = renderer.render_all(progress, daemon.effect_id);
+                        let params = daemon.render_params(progress, daemon.effect_id);
+                        let report = renderer.render_all(params);
                         frame_log.add(report);
                     }
                 }
             }
         } else if resized {
-            let report = renderer.render_all(1.0, EFFECT_FADE);
+            let report = renderer.render_all(RenderParams::static_frame());
             frame_log.add(report);
+            pending_final = report.frames == 0;
         }
     }
 }
