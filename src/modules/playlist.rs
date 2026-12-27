@@ -10,10 +10,7 @@ pub struct Playlist {
 }
 
 fn is_image(path: &Path) -> bool {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some(e) => matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"),
-        None => false,
-    }
+    crate::modules::decode_image::source_kind(path).is_some()
 }
 
 impl Playlist {
@@ -60,14 +57,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hyperemia-playlist-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        for name in ["b.jpg", "a.png", "notes.txt", "c.webp"] {
+        for name in ["b.jpg", "a.png", "notes.txt", "c.webp", "d.mp4", "e.gif"] {
             fs::write(dir.join(name), b"x").unwrap();
         }
         let mut pl = Playlist::scan(&dir);
-        assert_eq!(pl.files.len(), 3);
+        assert_eq!(pl.files.len(), 5);
+        assert!(!pl.files.contains(&dir.join("notes.txt")));
         pl.select(&dir.join("a.png"));
         assert_eq!(pl.next_path(), Some(dir.join("b.jpg")));
-        assert_eq!(pl.prev_path(), Some(dir.join("c.webp")));
+        assert_eq!(pl.prev_path(), Some(dir.join("e.gif")));
         let _ = fs::remove_dir_all(&dir);
     }
 }

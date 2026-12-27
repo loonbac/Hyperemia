@@ -81,6 +81,12 @@ fn present_mode_for(caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
     caps.present_modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageSlot {
+    A,
+    B,
+}
+
 struct TextureSlot {
     texture: wgpu::Texture,
     width: u32,
@@ -105,6 +111,16 @@ pub struct Renderer {
     pub reconfigure_count: u64,
 }
 
+fn write_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, img: &DecodedImage) {
+    let size = wgpu::Extent3d { width: img.width.max(1), height: img.height.max(1), depth_or_array_layers: 1 };
+    queue.write_texture(
+        wgpu::ImageCopyTexture { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        &img.rgba,
+        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(img.width.max(1) * 4), rows_per_image: Some(img.height.max(1)) },
+        size,
+    );
+}
+
 fn make_texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &DecodedImage) -> wgpu::Texture {
     let size = wgpu::Extent3d { width: img.width.max(1), height: img.height.max(1), depth_or_array_layers: 1 };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -117,12 +133,7 @@ fn make_texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &DecodedImage) 
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::ImageCopyTexture { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        &img.rgba,
-        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(img.width.max(1) * 4), rows_per_image: Some(img.height.max(1)) },
-        size,
-    );
+    write_texture(queue, &texture, img);
     texture
 }
 
@@ -295,6 +306,38 @@ impl Renderer {
             TextureSlot { texture, width: img.width.max(1), height: img.height.max(1) }
         });
         for slot in &mut self.slots { slot.bind_group = None; }
+    }
+
+    /// Upload one video frame into the existing texture for `which` slot when
+    /// its dimensions match (no bind-group recreation); recreate only on size
+    /// change. Keeps set_images intact for stills and transition setup.
+    pub fn update_image(&mut self, which: ImageSlot, img: &DecodedImage) {
+        let (w, h) = (img.width.max(1), img.height.max(1));
+        let mut recreated = false;
+        let existing_matches = match which {
+            ImageSlot::A => matches!(&self.tex_a, Some(t) if t.width == w && t.height == h),
+            ImageSlot::B => matches!(&self.tex_b, Some(t) if t.width == w && t.height == h),
+        };
+        if existing_matches {
+            let ts = match which {
+                ImageSlot::A => self.tex_a.as_ref(),
+                ImageSlot::B => self.tex_b.as_ref(),
+            };
+            if let Some(ts) = ts {
+                write_texture(&self.queue, &ts.texture, img);
+            }
+        } else {
+            let texture = make_texture(&self.device, &self.queue, img);
+            let slot = TextureSlot { texture, width: w, height: h };
+            match which {
+                ImageSlot::A => self.tex_a = Some(slot),
+                ImageSlot::B => self.tex_b = Some(slot),
+            }
+            recreated = true;
+        }
+        if recreated {
+            for slot in &mut self.slots { slot.bind_group = None; }
+        }
     }
 
     fn ensure_bind_group(&mut self, slot_idx: usize) {

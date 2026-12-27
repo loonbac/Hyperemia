@@ -60,7 +60,7 @@
           version = "0.1.0";
           src = ./.;
           cargoHash = "sha256-HkmvYpDmRsdtcGXdAuN6amkGt4jMi8VPdmls5i9+8A4=";
-          nativeBuildInputs = [ (bloodRunner pkgs) pkgs.pkg-config pkgs.patchelf pkgs.clang pkgs.lld pkgs.binutils ];
+          nativeBuildInputs = [ (bloodRunner pkgs) pkgs.pkg-config pkgs.patchelf pkgs.clang pkgs.lld pkgs.binutils pkgs.makeWrapper ];
           buildInputs = runtimeLibs;
           # build.rs runs the Blood compiler to produce the cdylib it links.
           BLOOD_BIN = "${bloodRunner pkgs}/bin/blood";
@@ -74,8 +74,12 @@
               exit 1
             fi
             install -Dm755 "$so" $out/lib/libhyperemia_blood.so
+            # ffmpeg/ffprobe for video wallpapers: put them on the wrapped binary's
+            # PATH so the daemon works without system ffmpeg.
+            wrapProgram $out/bin/hyperemia \
+              --prefix PATH : ${pkgs.ffmpeg}/bin
             patchelf --set-rpath "$out/lib:${lib.makeLibraryPath runtimeLibs}" \
-              $out/bin/hyperemia
+              $out/bin/.hyperemia-wrapped
             # Keep the buildInputs closure references (vulkan-loader, mesa, libglvnd,
             # libxkbcommon) that patchelf's rpath shrink would otherwise drop.
             mkdir -p "$out/nix-support"
@@ -85,7 +89,7 @@
           '';
           # Avoid the fixup hook shrinking the explicit GPU rpath entries away.
           dontPatchELF = true;
-          allowedReferences = [ "out" ] ++ runtimeLibs ++ [ pkgs.glibc ];
+          allowedReferences = [ "out" ] ++ runtimeLibs ++ [ pkgs.glibc pkgs.bashNonInteractive pkgs.ffmpeg.bin ];
           meta = {
             description = "Wallpaper daemon: Blood state/transitions + Rust layer-shell/wgpu host";
             license = lib.licenses.mit;
@@ -122,6 +126,7 @@
             clang
             lld
             binutils
+            ffmpeg
           ];
         };
       });

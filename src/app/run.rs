@@ -2,10 +2,10 @@
 //! Rendering happens only on configure, IPC changes and transition frames.
 
 use crate::modules::blood_ffi;
-use crate::modules::decode_image::{load_rgba, DecodedImage};
+use crate::modules::decode_image::{DecodedImage, LoadedSource};
 use crate::modules::ipc::{effect_names, parse_command, Command, EFFECT_ALIASES, MAX_FPS, MIN_FPS};
 use crate::modules::playlist::Playlist;
-use crate::modules::renderer::{RenderParams, RenderReport, Renderer, EFFECT_FADE};
+use crate::modules::renderer::{ImageSlot, RenderParams, RenderReport, Renderer, EFFECT_FADE};
 use crate::modules::wayland_host::WaylandHost;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -97,7 +97,9 @@ struct Daemon {
     duration_ms: u64,
     fps: u32,
     current: DecodedImage,
+    current_video: Option<crate::modules::video_source::VideoSource>,
     incoming: Option<DecodedImage>,
+    incoming_video: Option<crate::modules::video_source::VideoSource>,
     playlist: Playlist,
     started: Option<Instant>,
     frozen_elapsed_ms: u64,
@@ -193,25 +195,88 @@ impl Daemon {
     }
 
     fn set_image(&mut self, path: &Path, effect: &Option<String>) -> Result<String, String> {
-        let decoded = load_rgba(path)?;
+        // Open/decode (or spawn video and wait for its first frame) BEFORE
+        // mutating any daemon state, so errors leave the wallpaper untouched.
+        let (loaded, first_frame) = LoadedSource::open_with_frame(path)?;
+        let video = match loaded {
+            LoadedSource::Video(v) => Some(v),
+            LoadedSource::Still(_) => None,
+        };
         let (id, name) = self.resolve_effect(effect);
         self.effect_id = id;
         self.effect_name = name;
         self.playlist.select(path);
         if id == EFFECT_NONE {
             // awww None: instant copy, done immediately, no transition frames.
-            self.current = decoded;
+            self.current = first_frame;
+            self.current_video = video;
             self.incoming = None;
+            self.incoming_video = None;
             self.mode = blood_ffi::MODE_IDLE;
             self.frozen_elapsed_ms = 0;
             self.started = None;
             return Ok(format!("ok set {} effect=none", path.display()));
         }
-        self.incoming = Some(decoded);
+        self.incoming = Some(first_frame);
+        self.incoming_video = video;
         self.mode = blood_ffi::next_mode(self.mode, blood_ffi::EVENT_SET_IMAGE);
         self.frozen_elapsed_ms = 0;
         self.started = if self.pause_reasons.is_empty() { Some(Instant::now()) } else { None };
         Ok(format!("ok set {} effect={}", path.display(), self.effect_name))
+    }
+
+    /// Non-blocking poll of active video players. Returns true when a frame
+    /// was uploaded to the renderer. Skipped while paused so the bounded
+    /// channel backpressures ffmpeg instead of draining frames.
+    fn poll_video_frames(&mut self, renderer: &mut Renderer) -> bool {
+        if !self.pause_reasons.is_empty() {
+            return false;
+        }
+        let debug = std::env::var("HYPEREMIA_DEBUG").ok().as_deref() == Some("1");
+        let mut changed = false;
+        let mut drop_current = false;
+        if let Some(video) = self.current_video.as_mut() {
+            if let Some(frame) = video.poll_latest() {
+                renderer.update_image(ImageSlot::A, &frame);
+                self.current = frame;
+                changed = true;
+            } else if video.is_finished() {
+                drop_current = true;
+            }
+        }
+        if drop_current {
+            if debug {
+                eprintln!("hyperemia[debug] current video ended; keeping last frame frozen: {}", self.current.path);
+            }
+            self.current_video = None;
+        }
+        let mut drop_incoming = false;
+        if let Some(video) = self.incoming_video.as_mut() {
+            if let Some(frame) = video.poll_latest() {
+                renderer.update_image(ImageSlot::B, &frame);
+                self.incoming = Some(frame);
+                changed = true;
+            } else if video.is_finished() {
+                drop_incoming = true;
+            }
+        }
+        if drop_incoming {
+            if debug {
+                eprintln!("hyperemia[debug] incoming video ended; keeping last frame frozen: {}", self.incoming.as_ref().map(|i| i.path.clone()).unwrap_or_default());
+            }
+            self.incoming_video = None;
+        }
+        changed
+    }
+
+    /// Render params that show the current wallpaper: slot A (which video
+    /// frames update) when a video is playing, otherwise the landed frame.
+    fn idle_render_params(&self) -> RenderParams {
+        if self.current_video.is_some() {
+            RenderParams { progress: 0.0, effect: EFFECT_FADE, ..RenderParams::static_frame() }
+        } else {
+            RenderParams::static_frame()
+        }
     }
 }
 
@@ -395,9 +460,16 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         slot.dirty_size = false;
     }
 
-    let initial = match &image_arg {
-        Some(p) => load_rgba(p)?,
-        None => black_image(),
+    let (mut initial_source, initial) = match &image_arg {
+        Some(p) => {
+            let (src, frame) = LoadedSource::open_with_frame(p)?;
+            (Some(src), frame)
+        }
+        None => (None, black_image()),
+    };
+    let initial_video = match initial_source.take() {
+        Some(LoadedSource::Video(v)) => Some(v),
+        Some(LoadedSource::Still(_)) | None => None,
     };
     let initial_dir = image_arg.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from("."));
     let mut playlist = Playlist::scan(&initial_dir);
@@ -414,7 +486,9 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         duration_ms,
         fps,
         current: initial,
+        current_video: initial_video,
         incoming: None,
+        incoming_video: None,
         playlist,
         started: None,
         frozen_elapsed_ms: 0,
@@ -436,7 +510,7 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         let mut pending = true;
         let mut tries = 0;
         while pending && tries < 120 {
-            let report = renderer.render_all(RenderParams::static_frame());
+            let report = renderer.render_all(daemon.idle_render_params());
             if report.frames > 0 { pending = false; }
             tries += 1;
             if pending { std::thread::sleep(Duration::from_millis(5)); }
@@ -455,9 +529,18 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
     loop {
         let transitioning = daemon.mode == blood_ffi::MODE_TRANSITIONING;
         let render_active = blood_ffi::should_render(daemon.mode, daemon.pause_count);
+        let paused = !daemon.pause_reasons.is_empty();
+        let video_playing = !paused && (daemon.current_video.is_some() || daemon.incoming_video.is_some());
         let frame_interval = daemon.frame_interval();
         let timeout_ms: i32 = if pending_final {
             0
+        } else if video_playing {
+            if next_frame_due > Instant::now() {
+                let wait = next_frame_due.saturating_duration_since(Instant::now());
+                wait.as_millis().max(1) as i32
+            } else {
+                0
+            }
         } else if transitioning && render_active {
             let now = Instant::now();
             if next_frame_due > now {
@@ -550,12 +633,10 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
                     if needs_render {
                         if daemon.effect_id == EFFECT_NONE && daemon.incoming.is_none() {
                             // Instant swap: current already is the new image.
-                            let current_clone = DecodedImage { width: daemon.current.width, height: daemon.current.height, rgba: daemon.current.rgba.clone(), path: daemon.current.path.clone() };
-                            renderer.set_images(Some(&current_clone), Some(&current_clone));
+                            renderer.set_images(Some(&daemon.current), Some(&daemon.current));
                             pending_final = true;
                         } else if let Some(incoming) = &daemon.incoming {
-                            let current_clone = DecodedImage { width: daemon.current.width, height: daemon.current.height, rgba: daemon.current.rgba.clone(), path: daemon.current.path.clone() };
-                            renderer.set_images(Some(&current_clone), Some(incoming));
+                            renderer.set_images(Some(&daemon.current), Some(incoming));
                         }
                         next_frame_due = Instant::now();
                     }
@@ -574,7 +655,7 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         clients = kept;
 
         if pending_final {
-            let report = renderer.render_all(RenderParams::static_frame());
+            let report = renderer.render_all(daemon.idle_render_params());
             frame_log.add(report);
             if report.frames > 0 {
                 pending_final = false;
@@ -585,8 +666,40 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
             continue;
         }
 
-        // Transition tick / static render (paced to display rate = fps).
-        if daemon.mode == blood_ffi::MODE_TRANSITIONING {
+        // One paced render tick per iteration: transition progress or video
+        // playback (newest uploaded frame shown on its own slot). Idle with
+        // no live video does zero renders.
+        if video_playing {
+            let _ = daemon.poll_video_frames(&mut renderer);
+            let now = Instant::now();
+            let has_player = daemon.current_video.is_some() || daemon.incoming_video.is_some();
+            if has_player && now >= next_frame_due {
+                next_frame_due = now + frame_interval;
+                let params = if daemon.mode == blood_ffi::MODE_TRANSITIONING {
+                    let elapsed = daemon.elapsed_ms();
+                    if elapsed >= daemon.duration_ms {
+                        daemon.mode = blood_ffi::next_mode(daemon.mode, blood_ffi::EVENT_TICK_FINISHED);
+                        if let Some(incoming) = daemon.incoming.take() {
+                            daemon.current = incoming;
+                        }
+                        // Landed slot is A: promote the incoming player so its
+                        // next frames update slot A (old player drops here).
+                        daemon.current_video = daemon.incoming_video.take();
+                        daemon.frozen_elapsed_ms = 0;
+                        daemon.started = None;
+                        renderer.set_images(Some(&daemon.current), Some(&daemon.current));
+                        daemon.idle_render_params()
+                    } else {
+                        let progress = blood_ffi::eased_progress(elapsed, daemon.duration_ms);
+                        daemon.render_params(progress, daemon.effect_id)
+                    }
+                } else {
+                    daemon.idle_render_params()
+                };
+                let report = renderer.render_all(params);
+                frame_log.add(report);
+            }
+        } else if daemon.mode == blood_ffi::MODE_TRANSITIONING {
             if blood_ffi::should_render(daemon.mode, daemon.pause_count) {
                 let now = Instant::now();
                 if now >= next_frame_due {
@@ -597,11 +710,13 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
                         if let Some(incoming) = daemon.incoming.take() {
                             daemon.current = incoming;
                         }
+                        // Landed slot is A: promote the incoming player if any.
+                        daemon.current_video = daemon.incoming_video.take();
                         daemon.frozen_elapsed_ms = 0;
                         daemon.started = None;
                         renderer.set_images(Some(&daemon.current), Some(&daemon.current));
                         // Final landing: keep pending until a frame is presented.
-                        let report = renderer.render_all(RenderParams::static_frame());
+                        let report = renderer.render_all(daemon.idle_render_params());
                         frame_log.add(report);
                         pending_final = report.frames == 0;
                     } else {
@@ -613,7 +728,7 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
                 }
             }
         } else if resized {
-            let report = renderer.render_all(RenderParams::static_frame());
+            let report = renderer.render_all(daemon.idle_render_params());
             frame_log.add(report);
             pending_final = report.frames == 0;
         }
