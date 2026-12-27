@@ -18,6 +18,47 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CLIENT_VERBS: [&str; 8] = ["set", "next", "prev", "list-effects", "status", "pause", "resume", "duration"];
 
+/// Cap transition rendering to ~125 fps (8ms) so progress is sampled smoothly
+/// at display rate instead of bursting whenever poll returns early.
+const FRAME_INTERVAL: Duration = Duration::from_millis(8);
+
+struct FrameLog {
+    debug: bool,
+    last: Instant,
+    frames: u64,
+    skipped_timeout: u64,
+    skipped_outdated: u64,
+    skipped_other: u64,
+    reconfigures: u64,
+}
+
+impl FrameLog {
+    fn new(debug: bool) -> Self {
+        FrameLog { debug, last: Instant::now(), frames: 0, skipped_timeout: 0, skipped_outdated: 0, skipped_other: 0, reconfigures: 0 }
+    }
+    fn add(&mut self, report: crate::modules::renderer::RenderReport) {
+        if !self.debug { return; }
+        self.frames += report.frames as u64;
+        self.skipped_timeout += report.skipped_timeout as u64;
+        self.skipped_outdated += report.skipped_outdated as u64;
+        self.skipped_other += report.skipped_other as u64;
+        self.reconfigures += report.reconfigures as u64;
+        if self.last.elapsed() >= Duration::from_millis(1000) {
+            let secs = self.last.elapsed().as_secs_f64();
+            eprintln!(
+                "hyperemia[debug] fps={:.1} frames={} skipped_timeout={} skipped_outdated={} skipped_other={} reconfigures={}",
+                self.frames as f64 / secs, self.frames, self.skipped_timeout, self.skipped_outdated, self.skipped_other, self.reconfigures
+            );
+            self.last = Instant::now();
+            self.frames = 0;
+            self.skipped_timeout = 0;
+            self.skipped_outdated = 0;
+            self.skipped_other = 0;
+            self.reconfigures = 0;
+        }
+    }
+}
+
 fn socket_path() -> PathBuf {
     if let Ok(p) = std::env::var("HYPEREMIA_SOCKET") {
         return PathBuf::from(p);
@@ -272,12 +313,24 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
     renderer.render_all(1.0, EFFECT_FADE);
 
     let listener_fd = listener.as_raw_fd();
+    let debug = std::env::var("HYPEREMIA_DEBUG").ok().as_deref() == Some("1");
+    let mut frame_log = FrameLog::new(debug);
     let mut clients: Vec<(UnixStream, String)> = Vec::new();
+    let mut next_frame_due = Instant::now();
 
     loop {
         let transitioning = daemon.mode == blood_ffi::MODE_TRANSITIONING;
         let render_active = blood_ffi::should_render(daemon.mode, daemon.pause_count);
-        let timeout_ms: i32 = if transitioning && render_active { 8 } else { -1 };
+        let timeout_ms: i32 = if transitioning && render_active {
+            let now = Instant::now();
+            if next_frame_due > now {
+                next_frame_due.saturating_duration_since(now).as_millis().min(8) as i32
+            } else {
+                0
+            }
+        } else {
+            -1
+        };
 
         // Build poll set: wayland fd + listener + clients.
         let wayland_fd = host.connection.backend().poll_fd().as_raw_fd();
@@ -320,22 +373,23 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
             }
         }
 
-        // IPC accept.
-        if fds.get(1).map(|f| f.revents & libc::POLLIN != 0).unwrap_or(false) || guard_is_none(&fds) {
-            loop {
-                match listener.accept() {
-                    Ok((stream, _)) => { let _ = stream.set_nonblocking(true); clients.push((stream, String::new())); }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
+        // IPC accept: always drain the non-blocking listener so a busy render
+        // loop never starves clients.
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(true);
+                    clients.push((stream, String::new()));
                 }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
             }
         }
-        // IPC read clients (also opportunistically when just accepted).
+        // IPC read clients: always try a non-blocking read on every client so
+        // newly accepted connections are processed before rendering.
         let mut replies: Vec<(usize, String)> = Vec::new();
         let mut done_clients: BTreeSet<usize> = BTreeSet::new();
         for (idx, (stream, buf)) in clients.iter_mut().enumerate() {
-            let readable = fds.get(2 + idx).map(|f| f.revents & (libc::POLLIN | libc::POLLHUP) != 0).unwrap_or(true);
-            if !readable { continue; }
             let mut chunk = [0u8; 4096];
             match stream.read(&mut chunk) {
                 Ok(0) => { done_clients.insert(idx); }
@@ -360,6 +414,7 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
                             let current_clone = DecodedImage { width: daemon.current.width, height: daemon.current.height, rgba: daemon.current.rgba.clone(), path: daemon.current.path.clone() };
                             renderer.set_images(Some(&current_clone), Some(incoming));
                         }
+                        next_frame_due = Instant::now();
                     }
                     r
                 }
@@ -375,26 +430,33 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         }
         clients = kept;
 
-        // Transition tick / static render.
+        // Transition tick / static render (paced to display rate).
         if daemon.mode == blood_ffi::MODE_TRANSITIONING {
             if blood_ffi::should_render(daemon.mode, daemon.pause_count) {
-                let elapsed = daemon.elapsed_ms();
-                if elapsed >= daemon.duration_ms {
-                    daemon.mode = blood_ffi::next_mode(daemon.mode, blood_ffi::EVENT_TICK_FINISHED);
-                    if let Some(incoming) = daemon.incoming.take() {
-                        daemon.current = incoming;
+                let now = Instant::now();
+                if now >= next_frame_due {
+                    next_frame_due = now + FRAME_INTERVAL;
+                    let elapsed = daemon.elapsed_ms();
+                    if elapsed >= daemon.duration_ms {
+                        daemon.mode = blood_ffi::next_mode(daemon.mode, blood_ffi::EVENT_TICK_FINISHED);
+                        if let Some(incoming) = daemon.incoming.take() {
+                            daemon.current = incoming;
+                        }
+                        daemon.frozen_elapsed_ms = 0;
+                        daemon.started = None;
+                        renderer.set_images(Some(&daemon.current), Some(&daemon.current));
+                        let report = renderer.render_all(1.0, EFFECT_FADE);
+                        frame_log.add(report);
+                    } else {
+                        let progress = blood_ffi::eased_progress(elapsed, daemon.duration_ms);
+                        let report = renderer.render_all(progress, daemon.effect_id);
+                        frame_log.add(report);
                     }
-                    daemon.frozen_elapsed_ms = 0;
-                    daemon.started = None;
-                    renderer.set_images(Some(&daemon.current), Some(&daemon.current));
-                    renderer.render_all(1.0, EFFECT_FADE);
-                } else {
-                    let progress = blood_ffi::eased_progress(elapsed, daemon.duration_ms);
-                    renderer.render_all(progress, daemon.effect_id);
                 }
             }
         } else if resized {
-            renderer.render_all(1.0, EFFECT_FADE);
+            let report = renderer.render_all(1.0, EFFECT_FADE);
+            frame_log.add(report);
         }
     }
 }

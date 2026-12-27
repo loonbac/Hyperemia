@@ -25,8 +25,42 @@ struct Slot {
     height: u32,
     format: Option<wgpu::TextureFormat>,
     alpha_mode: wgpu::CompositeAlphaMode,
+    present_mode: wgpu::PresentMode,
+    outdated_reconfigured: bool,
     uniform_buffer: wgpu::Buffer,
     bind_group: Option<wgpu::BindGroup>,
+}
+
+/// Per-render outcome so the main loop can keep IPC responsive and avoid
+/// blocking or retry storms on the swapchain.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderReport {
+    /// Slots that acquired a texture and submitted a present.
+    pub frames: u32,
+    /// Slots skipped because `get_current_texture` returned Timeout.
+    pub skipped_timeout: u32,
+    /// Slots skipped because `get_current_texture` returned Outdated/Lost.
+    pub skipped_outdated: u32,
+    /// Slots skipped because `get_current_texture` returned another error.
+    pub skipped_other: u32,
+    /// Surfaces reconfigured during this call.
+    pub reconfigures: u32,
+}
+
+fn debug_enabled() -> bool {
+    std::env::var("HYPEREMIA_DEBUG").ok().as_deref() == Some("1")
+}
+
+fn present_mode_for(caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
+    // Prefer a non-blocking, compositor-paced present mode: Mailbox never
+    // blocks on vsync, then Immediate, then Fifo only as a last resort.
+    for mode in [wgpu::PresentMode::Mailbox, wgpu::PresentMode::Immediate, wgpu::PresentMode::Fifo] {
+        if caps.present_modes.contains(&mode) {
+            return mode;
+        }
+    }
+    caps.present_modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo)
 }
 
 struct TextureSlot {
@@ -49,6 +83,8 @@ pub struct Renderer {
     tex_a: Option<TextureSlot>,
     tex_b: Option<TextureSlot>,
     texture_layout: wgpu::BindGroupLayout,
+    debug: bool,
+    pub reconfigure_count: u64,
 }
 
 fn make_texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &DecodedImage) -> wgpu::Texture {
@@ -123,6 +159,8 @@ impl Renderer {
             instance, device, queue, adapter, pipeline: None, shader, pipeline_layout, sampler,
             slots: Vec::new(), surfaces_raw: Vec::new(),
             tex_a: None, tex_b: None, texture_layout,
+            debug: debug_enabled(),
+            reconfigure_count: 0,
         })
     }
 
@@ -133,6 +171,8 @@ impl Renderer {
                 width: 0, height: 0,
                 format: None,
                 alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                present_mode: wgpu::PresentMode::Fifo,
+                outdated_reconfigured: false,
                 uniform_buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("hyperemia-uniform"), size: std::mem::size_of::<Uniforms>() as u64,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
@@ -144,12 +184,16 @@ impl Renderer {
         let w = width.max(1);
         let h = height.max(1);
         if self.slots[slot].width != w || self.slots[slot].height != h {
-            let (format, alpha_mode) = {
+            let (format, alpha_mode, present_mode) = {
                 let caps = self.slots[slot].surface.get_capabilities(&self.adapter);
                 let format = caps.formats.iter().copied().find(|f| *f == wgpu::TextureFormat::Bgra8UnormSrgb)
                     .or_else(|| caps.formats.iter().copied().find(|f| f.is_srgb()))
                     .unwrap_or(caps.formats[0]);
-                (format, caps.alpha_modes[0])
+                let pm = present_mode_for(&caps);
+                if self.debug {
+                    eprintln!("hyperemia[debug] slot={slot} caps present_modes={:?} chosen={pm:?} formats={:?} alpha={:?}", caps.present_modes, caps.formats, caps.alpha_modes);
+                }
+                (format, caps.alpha_modes[0], pm)
             };
             if self.pipeline.is_none() {
                 self.pipeline = Some(self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -167,34 +211,46 @@ impl Renderer {
             let s = &mut self.slots[slot];
             s.format = Some(format);
             s.alpha_mode = alpha_mode;
+            s.present_mode = present_mode;
             s.surface.configure(&self.device, &wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format, width: w, height: h,
-                present_mode: wgpu::PresentMode::Fifo,
+                present_mode,
                 alpha_mode,
                 view_formats: vec![],
                 desired_maximum_frame_latency: 2,
             });
             s.width = w;
             s.height = h;
+            s.outdated_reconfigured = false;
             s.bind_group = None;
+            self.reconfigure_count += 1;
+            if self.debug {
+                eprintln!("hyperemia[debug] configure slot={slot} {w}x{h} present={present_mode:?} total_reconfigures={}", self.reconfigure_count);
+            }
         }
         Ok(())
     }
 
-    fn reconfigure_surface(&mut self, idx: usize) {
-        let Some(format) = self.slots[idx].format else { return };
+    fn reconfigure_surface(&mut self, idx: usize) -> bool {
+        let Some(format) = self.slots[idx].format else { return false };
         let alpha_mode = self.slots[idx].alpha_mode;
+        let present_mode = self.slots[idx].present_mode;
         let (w, h) = (self.slots[idx].width, self.slots[idx].height);
-        if w == 0 || h == 0 { return; }
+        if w == 0 || h == 0 { return false; }
         self.slots[idx].surface.configure(&self.device, &wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format, width: w, height: h,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         });
+        self.reconfigure_count += 1;
+        if self.debug {
+            eprintln!("hyperemia[debug] reconfigure slot={idx} {w}x{h} present={present_mode:?} total_reconfigures={}", self.reconfigure_count);
+        }
+        true
     }
 
     fn make_surface(&self, display_ptr: usize, surface_ptr: usize) -> Result<wgpu::Surface<'static>, String> {
@@ -242,8 +298,9 @@ impl Renderer {
         self.slots[slot_idx].bind_group = Some(bg);
     }
 
-    pub fn render_all(&mut self, progress: f32, effect: u32) {
-        if self.tex_a.is_none() || self.tex_b.is_none() || self.pipeline.is_none() { return; }
+    pub fn render_all(&mut self, progress: f32, effect: u32) -> RenderReport {
+        let mut report = RenderReport::default();
+        if self.tex_a.is_none() || self.tex_b.is_none() || self.pipeline.is_none() { return report; }
         let (a_size, b_size) = (
             [self.tex_a.as_ref().unwrap().width as f32, self.tex_a.as_ref().unwrap().height as f32],
             [self.tex_b.as_ref().unwrap().width as f32, self.tex_b.as_ref().unwrap().height as f32],
@@ -259,17 +316,33 @@ impl Renderer {
             }));
             let frame = match self.slots[idx].surface.get_current_texture() {
                 Ok(f) => f,
-                Err(wgpu::SurfaceError::Outdated) | Err(wgpu::SurfaceError::Lost) => {
-                    // The Wayland surface was resized/outdated (or the compositor
-                    // released the swapchain): recreate the swapchain and retry
-                    // once so the transition keeps advancing.
-                    self.reconfigure_surface(idx);
-                    match self.slots[idx].surface.get_current_texture() {
-                        Ok(f) => f,
-                        Err(_) => continue,
-                    }
+                Err(wgpu::SurfaceError::Timeout) => {
+                    // Not ready: skip this frame, never block or spin.
+                    report.skipped_timeout += 1;
+                    if self.debug { eprintln!("hyperemia[debug] get_current_texture slot={idx} err=Timeout -> skip"); }
+                    continue;
                 }
-                Err(_) => continue,
+                Err(wgpu::SurfaceError::Outdated) | Err(wgpu::SurfaceError::Lost) => {
+                    // The compositor asked for a new swapchain. Reconfigure at
+                    // most once per actual size/format change and skip this
+                    // frame; never retry in a loop (avoids retry storms).
+                    report.skipped_outdated += 1;
+                    if !self.slots[idx].outdated_reconfigured {
+                        self.slots[idx].outdated_reconfigured = true;
+                        if self.debug { eprintln!("hyperemia[debug] get_current_texture slot={idx} err=Outdated/Lost -> reconfigure+skip"); }
+                        if self.reconfigure_surface(idx) {
+                            report.reconfigures += 1;
+                        }
+                    } else if self.debug {
+                        eprintln!("hyperemia[debug] get_current_texture slot={idx} err=Outdated/Lost -> skip (already reconfigured)");
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    report.skipped_other += 1;
+                    if self.debug { eprintln!("hyperemia[debug] get_current_texture slot={idx} err={e:?} -> skip"); }
+                    continue;
+                }
             };
             let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
             let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("hyperemia-frame") });
@@ -287,7 +360,9 @@ impl Renderer {
             }
             self.queue.submit(Some(encoder.finish()));
             frame.present();
+            report.frames += 1;
         }
+        report
     }
 }
 
@@ -301,5 +376,18 @@ mod tests {
     #[test]
     fn uniforms_are_48_bytes_no_padding() {
         assert_eq!(std::mem::size_of::<super::Uniforms>(), 48);
+    }
+
+    #[test]
+    fn present_mode_prefers_mailbox_then_fifo() {
+        let caps = wgpu::SurfaceCapabilities {
+            formats: vec![wgpu::TextureFormat::Bgra8UnormSrgb],
+            present_modes: vec![wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox],
+            alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        };
+        assert_eq!(super::present_mode_for(&caps), wgpu::PresentMode::Mailbox);
+        let caps_fifo = wgpu::SurfaceCapabilities { present_modes: vec![wgpu::PresentMode::Fifo], ..caps };
+        assert_eq!(super::present_mode_for(&caps_fifo), wgpu::PresentMode::Fifo);
     }
 }
