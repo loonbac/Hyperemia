@@ -339,7 +339,7 @@ impl Daemon {
         let now = Instant::now();
         let video = match loaded {
             LoadedSource::Video(v) => Some(ActiveVideo::new(v, now)),
-            LoadedSource::Still(_) => None,
+            LoadedSource::Still => None,
         };
         let (id, name) = self.resolve_effect(effect);
         self.effect_id = id;
@@ -558,7 +558,7 @@ pub fn main() -> i32 {
                 i += 1;
                 let raw = args.get(i).cloned().unwrap_or_default();
                 match raw.parse::<u32>() {
-                    Ok(v) if v >= MIN_FPS && v <= MAX_FPS => fps = v,
+                    Ok(v) if (MIN_FPS..=MAX_FPS).contains(&v) => fps = v,
                     _ => {
                         eprintln!("error: invalid --fps value {raw} (expected {MIN_FPS}..{MAX_FPS})");
                         return 2;
@@ -635,7 +635,7 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
     let init_now = Instant::now();
     let initial_video = match initial_source.take() {
         Some(LoadedSource::Video(v)) => Some(ActiveVideo::new(v, init_now)),
-        Some(LoadedSource::Still(_)) | None => None,
+        Some(LoadedSource::Still) | None => None,
     };
     let initial_dir = image_arg.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from("."));
     let mut playlist = Playlist::scan(&initial_dir);
@@ -1006,7 +1006,7 @@ mod tests {
         assert!(should_render_video_tick(false, true, false, false));
         assert!(should_render_video_tick(false, false, false, true));
         assert!(!should_render_video_tick(false, false, false, false));
-        let mut d = Daemon { mode: blood_ffi::MODE_TRANSITIONING, pause_count: 0, pause_reasons: BTreeSet::new(), effect_id: 6, effect_name: "honeycomb".into(), effect_angle_deg: 45.0, wave_scale: [20.0, 20.0], center: [0.5, 0.5], duration_ms: 1000, fps: 30, current: black_image(), current_video: None, incoming: Some(black_image()), incoming_video: None, playlist: Playlist { dir: PathBuf::new(), files: Vec::new(), current: None }, started: None, frozen_elapsed_ms: 500, retired_pipe_bytes: 0, retired_pipe_frames: 0 };
+        let mut d = Daemon { mode: blood_ffi::MODE_TRANSITIONING, pause_count: 0, pause_reasons: BTreeSet::new(), effect_id: 6, effect_name: "honeycomb".into(), effect_angle_deg: 45.0, wave_scale: [20.0, 20.0], center: [0.5, 0.5], duration_ms: 1000, fps: 30, current: black_image(), current_video: None, incoming: Some(black_image()), incoming_video: None, playlist: Playlist { files: Vec::new(), current: None }, started: None, frozen_elapsed_ms: 500, retired_pipe_bytes: 0, retired_pipe_frames: 0 };
         let p = video_tick_between_params(&d);
         assert_eq!(p.effect, 6);
         assert!(p.progress > 0.0 && p.progress < 1.0);

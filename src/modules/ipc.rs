@@ -105,7 +105,7 @@ fn parse_command_inner(line: &str, is_blood_effect: impl Fn(&str) -> bool) -> Re
         "fps" => {
             let raw = parts.next().ok_or("fps requires a value")?;
             let fps: u32 = raw.parse().map_err(|_| format!("invalid fps: {raw}"))?;
-            if fps < MIN_FPS || fps > MAX_FPS {
+            if !(MIN_FPS..=MAX_FPS).contains(&fps) {
                 return Err(format!("fps must be between {MIN_FPS} and {MAX_FPS}"));
             }
             Ok(Command::Fps { fps })

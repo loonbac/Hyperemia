@@ -51,9 +51,9 @@ pub fn source_kind(path: &Path) -> Option<SourceKind> {
     }
 }
 
-/// A loaded wallpaper source: decoded still or live video player.
+/// A loaded wallpaper source: static still or live video player.
 pub enum LoadedSource {
-    Still(DecodedImage),
+    Still,
     Video(crate::modules::video_source::VideoSource),
 }
 
@@ -65,20 +65,13 @@ impl LoadedSource {
         match source_kind(path) {
             Some(SourceKind::Still) => {
                 let img = load_rgba(path)?;
-                Ok((LoadedSource::Still(img.clone()), img))
+                Ok((LoadedSource::Still, img))
             }
             Some(SourceKind::Video) => {
                 let (video, first) = crate::modules::video_source::VideoSource::open_with_first_frame(path)?;
                 Ok((LoadedSource::Video(video), first))
             }
             None => Err(format!("cannot decode {}: unsupported file type", path.display())),
-        }
-    }
-
-    pub fn path_string(&self) -> String {
-        match self {
-            LoadedSource::Still(img) => img.path.clone(),
-            LoadedSource::Video(v) => v.path().display().to_string(),
         }
     }
 }

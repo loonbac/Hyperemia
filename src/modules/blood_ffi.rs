@@ -16,7 +16,9 @@ extern "C" {
     fn blood_thread_enter() -> i32;
     fn hyperemia_eased_progress(elapsed_ms: u64, duration_ms: u64) -> f32;
     fn hyperemia_effect_id_from_name(name_ptr: *const u8, name_len: usize) -> i32;
+    #[cfg(test)]
     fn hyperemia_effect_count() -> u32;
+    #[cfg(test)]
     fn hyperemia_hex_threshold(q: i64, r: i64, rings: u64) -> f32;
     fn hyperemia_next_mode(mode: u32, event: u32) -> u32;
     fn hyperemia_next_pause_count(count: u64, event: u32) -> u64;
@@ -49,12 +51,14 @@ pub fn effect_id_from_name(name: &str) -> Option<u32> {
     if id < 0 { None } else { Some(id as u32) }
 }
 
+#[cfg(test)]
 pub fn effect_count() -> u32 {
     enter();
     // SAFETY: no arguments.
     unsafe { hyperemia_effect_count() }
 }
 
+#[cfg(test)]
 pub fn hex_threshold(q: i64, r: i64, rings: u64) -> f32 {
     enter();
     // SAFETY: scalar arguments only.

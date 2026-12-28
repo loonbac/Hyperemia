@@ -348,8 +348,6 @@ fn timeout_failure(backend: DecodeBackend, path: &Path) -> OpenFailure {
 /// zero-allocation NV12 buffer recycle channel.
 pub struct VideoSource {
     path: PathBuf,
-    pub width: u32,
-    pub height: u32,
     pub fps: f64,
     frame_size: usize,
     rx: Option<Receiver<DecodedImage>>,
@@ -458,8 +456,6 @@ impl VideoSource {
             .map_err(|e| OpenFailure::Fatal(format!("cannot spawn video reader: {e}")))?;
         let source = VideoSource {
             path: path.to_path_buf(),
-            width,
-            height,
             fps: playback_fps,
             frame_size,
             rx: Some(rx),
@@ -480,10 +476,6 @@ impl VideoSource {
             }
         };
         Ok((source, first))
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     /// Wall-clock interval between consecutive decoded frames for 1.0x playback.
@@ -726,8 +718,6 @@ mod tests {
         tx.send(DecodedImage { width: 4, height: 2, data: PixelData::Nv12(vec![2; frame_size], Nv12Color::Bt709Limited), path: "a".into() }).unwrap();
         let mut src = VideoSource {
             path: PathBuf::from("a"),
-            width: 4,
-            height: 2,
             fps: 30.0,
             frame_size,
             rx: Some(rx),
@@ -799,8 +789,6 @@ mod tests {
         drop(tx);
         let src = VideoSource {
             path: PathBuf::from("x"),
-            width: 2,
-            height: 2,
             fps: 30.0,
             frame_size: nv12_frame_size(2, 2),
             rx: Some(rx),

@@ -4,7 +4,6 @@ use crate::modules::blood_ffi;
 use std::path::{Path, PathBuf};
 
 pub struct Playlist {
-    pub dir: PathBuf,
     pub files: Vec<PathBuf>,
     pub current: Option<usize>,
 }
@@ -25,7 +24,7 @@ impl Playlist {
             }
         }
         files.sort();
-        Playlist { dir: dir.to_path_buf(), files, current: None }
+        Playlist { files, current: None }
     }
 
     pub fn select(&mut self, path: &Path) {

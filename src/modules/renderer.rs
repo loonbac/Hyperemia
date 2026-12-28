@@ -270,22 +270,30 @@ fn create_texture(device: &wgpu::Device, label: &str, width: u32, height: u32, f
     })
 }
 
-fn make_slot_texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &DecodedImage) -> TextureSlot {
+fn make_slot_texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &DecodedImage) -> Option<TextureSlot> {
+    if !frame_planes_valid(img) {
+        eprintln!("hyperemia: rejecting malformed initial frame for {} ({}x{})", img.path, img.width, img.height);
+        return None;
+    }
     let (w, h) = (img.width.max(1), img.height.max(1));
     let textures = match &img.data {
         PixelData::Rgba(_) => {
             let texture = create_texture(device, "hyperemia-image", w, h, RGBA_FORMAT);
-            write_rgba_texture(queue, &texture, img);
+            if !write_rgba_texture(queue, &texture, img) {
+                return None;
+            }
             SlotTextures::Rgba(texture)
         }
         PixelData::Nv12(_, color) => {
             let y = create_texture(device, "hyperemia-y", w, h, LUMA_FORMAT);
             let uv = create_texture(device, "hyperemia-uv", (w / 2).max(1), (h / 2).max(1), CHROMA_FORMAT);
-            write_nv12_planes(queue, &y, &uv, img);
+            if !write_nv12_planes(queue, &y, &uv, img) {
+                return None;
+            }
             SlotTextures::Nv12 { y, uv, color: *color }
         }
     };
-    TextureSlot { width: w, height: h, textures }
+    Some(TextureSlot { width: w, height: h, textures })
 }
 
 impl Renderer {
@@ -450,8 +458,10 @@ impl Renderer {
     }
 
     pub fn set_images(&mut self, a: Option<&DecodedImage>, b: Option<&DecodedImage>) {
-        self.tex_a = a.map(|img| make_slot_texture(&self.device, &self.queue, img));
-        self.tex_b = b.map(|img| make_slot_texture(&self.device, &self.queue, img));
+        // A malformed replacement clears the slot instead of silently keeping
+        // the stale previous texture (make_slot_texture already logged why).
+        self.tex_a = a.and_then(|img| make_slot_texture(&self.device, &self.queue, img));
+        self.tex_b = b.and_then(|img| make_slot_texture(&self.device, &self.queue, img));
         for slot in &mut self.slots { slot.bind_group = None; }
     }
 
@@ -488,7 +498,10 @@ impl Renderer {
             _ => false,
         };
         if !reused {
-            *target = Some(make_slot_texture(&self.device, &self.queue, img));
+            let Some(slot) = make_slot_texture(&self.device, &self.queue, img) else {
+                return false;
+            };
+            *target = Some(slot);
             for slot in &mut self.slots { slot.bind_group = None; }
         }
         true
