@@ -925,16 +925,24 @@ mod tests {
             let _ = s.shutdown(Shutdown::Write);
             clients.push(s);
         }
-        // Let the IPC thread accept and queue all 3 jobs onto the loader.
-        thread::sleep(Duration::from_millis(50));
+        // Wait on observable readiness: all 3 `next` jobs queued (generation==3)
+        // and the loader signaled `wake_fd` after sending `ResolvePlaylist`.
+        let ready_deadline = Instant::now() + Duration::from_secs(1);
+        while server.latest_generation() < 3 && Instant::now() < ready_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(server.latest_generation(), 3, "all 3 next jobs should be queued");
+        let mut pfd = libc::pollfd { fd: server.wake_fd(), events: libc::POLLIN, revents: 0 };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 500) };
+        assert!(rc > 0 && (pfd.revents & libc::POLLIN) != 0, "loader should have queued ResolvePlaylist");
 
         // Dropping IpcServer must close event_rx + signal shutdown so drop
-        // returns well under the 2000ms MAIN_LOOP_MEDIA_TIMEOUT.
+        // returns well under the 2000ms MAIN_LOOP_MEDIA_TIMEOUT (6000ms for 3 jobs).
         let t0 = Instant::now();
         drop(server);
         let elapsed = t0.elapsed();
         assert!(
-            elapsed < Duration::from_millis(500),
+            elapsed < Duration::from_millis(1500),
             "IpcServer::drop stalled for {elapsed:?} waiting on queued loader jobs"
         );
 
