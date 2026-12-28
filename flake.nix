@@ -16,13 +16,13 @@
 
       # Blood compiler: official release archive (same one install.sh fetches).
       # Pinned by sha256 so the Blood cdylib build is reproducible.
-      bloodVersion = "0.0.23";
+      bloodVersion = "0.0.26";
       bloodCompiler = pkgs: pkgs.stdenvNoCC.mkDerivation {
         pname = "blood-compiler";
         version = bloodVersion;
         src = pkgs.fetchurl {
           url = "https://github.com/anomalyco/blood/releases/download/v${bloodVersion}/blood-${bloodVersion}-linux-x86_64.tar.gz";
-          sha256 = "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a";
+          sha256 = "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6";
         };
         dontUnpack = true;
         installPhase = ''
