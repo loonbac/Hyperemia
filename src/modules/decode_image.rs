@@ -26,10 +26,10 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
-    pub fn rgba(&self) -> &[u8] {
+    pub fn rgba(&self) -> Option<&[u8]> {
         match &self.data {
-            PixelData::Rgba(bytes) => bytes,
-            PixelData::Nv12(_, _) => &[],
+            PixelData::Rgba(bytes) => Some(bytes),
+            PixelData::Nv12(_, _) => None,
         }
     }
 }
@@ -106,7 +106,7 @@ mod tests {
         img.save(&path).unwrap();
         let decoded = load_rgba(&path).unwrap();
         assert_eq!((decoded.width, decoded.height), (3, 2));
-        assert_eq!(&decoded.rgba()[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&decoded.rgba().expect("rgba bytes")[0..4], &[10, 20, 30, 255]);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -125,7 +125,7 @@ mod tests {
     #[test]
     fn nv12_frames_split_luma_and_chroma() {
         let frame = DecodedImage { width: 4, height: 2, data: PixelData::Nv12(vec![1; 12], Nv12Color::Bt601Limited), path: String::new() };
-        assert!(frame.rgba().is_empty());
+        assert!(frame.rgba().is_none());
         let PixelData::Nv12(bytes, color) = &frame.data else { panic!("expected nv12") };
         assert_eq!((bytes.len(), *color), (4 * 2 * 3 / 2, Nv12Color::Bt601Limited));
     }

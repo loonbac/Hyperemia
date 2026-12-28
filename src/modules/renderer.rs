@@ -147,23 +147,59 @@ const RGBA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const LUMA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const CHROMA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
 
-/// Write an RGBA8 still into an Rgba8UnormSrgb texture (unchanged behavior).
-fn write_rgba_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, img: &DecodedImage) {
+/// Validate RGBA8 frame buffer length before GPU upload.
+fn rgba_bytes(img: &DecodedImage) -> Option<&[u8]> {
+    let (w, h) = (img.width.max(1) as usize, img.height.max(1) as usize);
+    let expected = w.checked_mul(h)?.checked_mul(4)?;
+    let bytes = img.rgba()?;
+    bytes.get(..expected)
+}
+
+/// Validate both NV12 planes (Y luma + interleaved UV chroma) before GPU upload
+/// so a short or malformed frame is rejected atomically without partial writes.
+fn nv12_plane_slices(img: &DecodedImage) -> Option<(&[u8], &[u8])> {
+    let (w, h) = (img.width.max(1) as usize, img.height.max(1) as usize);
+    let PixelData::Nv12(bytes, _) = &img.data else { return None };
+    let y_len = w.checked_mul(h)?;
+    let (cw, ch) = ((w / 2).max(1), (h / 2).max(1));
+    let uv_len = cw.checked_mul(ch)?.checked_mul(2)?;
+    let y_bytes = bytes.get(..y_len)?;
+    let uv_bytes = bytes.get(y_len..y_len.checked_add(uv_len)?)?;
+    Some((y_bytes, uv_bytes))
+}
+
+fn frame_planes_valid(img: &DecodedImage) -> bool {
+    match &img.data {
+        PixelData::Rgba(_) => rgba_bytes(img).is_some(),
+        PixelData::Nv12(_, _) => nv12_plane_slices(img).is_some(),
+    }
+}
+
+/// Write an RGBA8 still into an Rgba8UnormSrgb texture; returns false if the
+/// pixel buffer is shorter than `w*h*4` or not RGBA.
+fn write_rgba_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, img: &DecodedImage) -> bool {
+    let Some(bytes) = rgba_bytes(img) else {
+        eprintln!("hyperemia: skipping malformed RGBA frame for {} ({}x{})", img.path, img.width, img.height);
+        return false;
+    };
     let (w, h) = (img.width.max(1), img.height.max(1));
     queue.write_texture(
         wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        img.rgba(),
+        bytes,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
+    true
 }
 
-/// Upload an NV12 frame into its Y (R8) and UV (Rg8) plane textures.
-fn write_nv12_planes(queue: &wgpu::Queue, y: &wgpu::Texture, uv: &wgpu::Texture, img: &DecodedImage) {
+/// Upload an NV12 frame into its Y (R8) and UV (Rg8) plane textures; returns
+/// false without uploading either plane if the buffer is malformed/short.
+fn write_nv12_planes(queue: &wgpu::Queue, y: &wgpu::Texture, uv: &wgpu::Texture, img: &DecodedImage) -> bool {
+    let Some((y_bytes, uv_bytes)) = nv12_plane_slices(img) else {
+        eprintln!("hyperemia: skipping malformed NV12 frame for {} ({}x{})", img.path, img.width, img.height);
+        return false;
+    };
     let (w, h) = (img.width.max(1), img.height.max(1));
-    let PixelData::Nv12(bytes, _) = &img.data else { return };
-    let y_len = (w * h) as usize;
-    let Some(y_bytes) = bytes.get(..y_len) else { return };
     // Y plane: w*h bytes, one byte per pixel.
     queue.write_texture(
         wgpu::TexelCopyTextureInfo { texture: y, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -173,15 +209,13 @@ fn write_nv12_planes(queue: &wgpu::Queue, y: &wgpu::Texture, uv: &wgpu::Texture,
     );
     // UV plane: interleaved U/V pairs, one RG8 texel per 2x2 block.
     let (cw, ch) = ((w / 2).max(1), (h / 2).max(1));
-    let uv_len = (cw * ch * 2) as usize;
-    if let Some(uv_bytes) = bytes.get(y_len..y_len + uv_len) {
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: uv, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            uv_bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(cw * 2), rows_per_image: Some(ch) },
-            wgpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 },
-        );
-    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture: uv, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        uv_bytes,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(cw * 2), rows_per_image: Some(ch) },
+        wgpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 },
+    );
+    true
 }
 
 fn create_texture(device: &wgpu::Device, label: &str, width: u32, height: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
@@ -384,8 +418,13 @@ impl Renderer {
 
     /// Upload one frame into the existing slot textures when dimensions and
     /// pixel layout match (no bind-group recreation); recreate only on size or
-    /// kind change. Stills stay RGBA; video frames are NV12 Y+UV planes.
-    pub fn update_image(&mut self, which: ImageSlot, img: &DecodedImage) {
+    /// kind change. Returns false without mutating the slot if the frame's
+    /// pixel planes are short or malformed.
+    pub fn update_image(&mut self, which: ImageSlot, img: &DecodedImage) -> bool {
+        if !frame_planes_valid(img) {
+            eprintln!("hyperemia: rejecting malformed frame for {} ({}x{})", img.path, img.width, img.height);
+            return false;
+        }
         let (w, h) = (img.width.max(1), img.height.max(1));
         let target = match which {
             ImageSlot::A => &mut self.tex_a,
@@ -395,15 +434,17 @@ impl Renderer {
             (Some(TextureSlot { width, height, textures: SlotTextures::Nv12 { y, uv, color: slot_color } }), PixelData::Nv12(_, color))
                 if *width == w && *height == h =>
             {
-                *slot_color = *color;
-                write_nv12_planes(&self.queue, y, uv, img);
-                true
+                if write_nv12_planes(&self.queue, y, uv, img) {
+                    *slot_color = *color;
+                    true
+                } else {
+                    return false;
+                }
             }
             (Some(TextureSlot { width, height, textures: SlotTextures::Rgba(rgba) }), PixelData::Rgba(_))
                 if *width == w && *height == h =>
             {
-                write_rgba_texture(&self.queue, rgba, img);
-                true
+                write_rgba_texture(&self.queue, rgba, img)
             }
             _ => false,
         };
@@ -411,6 +452,7 @@ impl Renderer {
             *target = Some(make_slot_texture(&self.device, &self.queue, img));
             for slot in &mut self.slots { slot.bind_group = None; }
         }
+        true
     }
 
     fn ensure_bind_group(&mut self, slot_idx: usize) {
@@ -546,5 +588,23 @@ mod tests {
         assert_eq!(super::present_mode_for(&caps), wgpu::PresentMode::Mailbox);
         let caps_fifo = wgpu::SurfaceCapabilities { present_modes: vec![wgpu::PresentMode::Fifo], ..caps };
         assert_eq!(super::present_mode_for(&caps_fifo), wgpu::PresentMode::Fifo);
+    }
+
+    #[test]
+    fn plane_validators_reject_short_or_wrong_variant_buffers() {
+        use crate::modules::decode_image::{DecodedImage, Nv12Color, PixelData};
+        let ok_rgba = DecodedImage { width: 2, height: 2, data: PixelData::Rgba(vec![9; 16]), path: "ok.png".into() };
+        assert_eq!(super::rgba_bytes(&ok_rgba).map(|s| s.len()), Some(16));
+        let short_rgba = DecodedImage { width: 2, height: 2, data: PixelData::Rgba(vec![9; 12]), path: "short.png".into() };
+        assert!(super::rgba_bytes(&short_rgba).is_none());
+        let ok_nv12 = DecodedImage { width: 4, height: 2, data: PixelData::Nv12(vec![1; 12], Nv12Color::Bt709Limited), path: "ok.mp4".into() };
+        let (y, uv) = super::nv12_plane_slices(&ok_nv12).expect("valid nv12 planes");
+        assert_eq!((y.len(), uv.len()), (8, 4));
+        assert!(super::rgba_bytes(&ok_nv12).is_none());
+        let short_y = DecodedImage { width: 4, height: 2, data: PixelData::Nv12(vec![1; 7], Nv12Color::Bt709Limited), path: "short_y.mp4".into() };
+        assert!(super::nv12_plane_slices(&short_y).is_none());
+        let short_uv = DecodedImage { width: 4, height: 2, data: PixelData::Nv12(vec![1; 10], Nv12Color::Bt709Limited), path: "short_uv.mp4".into() };
+        assert!(super::nv12_plane_slices(&short_uv).is_none());
+        assert!(super::nv12_plane_slices(&ok_rgba).is_none());
     }
 }

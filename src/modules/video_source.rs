@@ -24,8 +24,10 @@ pub const MAX_LONG_SIDE: u32 = 1920;
 pub const TARGET_FPS: u32 = 30;
 /// Fallback when ffprobe reports `0/0` (unknown frame rate).
 const DEFAULT_PARSE_FPS: f64 = 30.0;
-/// How long opening a video waits for the first decoded frame before failing.
+/// How long software decode waits for the first video frame before failing.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded wait for a hardware decode backend before falling back to the next backend.
+const HW_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 /// Bounded frame queue depth (backpressure freezes decoding while paused).
 const QUEUE_CAP: usize = 2;
 /// Buffer recycle pool depth (queue + in-flight reader + held daemon slot).
@@ -271,10 +273,25 @@ struct ReaderState {
 }
 
 enum OpenFailure {
-    /// Backend exited before producing a frame (unsupported codec/hardware).
-    BackendExited(String),
-    /// Stream hung past `FIRST_FRAME_TIMEOUT`; abort rather than multiplying timeout.
-    TimedOut(String),
+    /// Backend could not decode this input (exited or HW driver timed out) -> try next backend.
+    TryNextBackend(String),
+    /// Fatal setup failure or final-backend timeout -> abort without trying further backends.
+    Fatal(String),
+}
+
+fn first_frame_timeout(backend: DecodeBackend) -> Duration {
+    match backend {
+        DecodeBackend::Cuda | DecodeBackend::Vaapi => HW_FIRST_FRAME_TIMEOUT,
+        DecodeBackend::Software => FIRST_FRAME_TIMEOUT,
+    }
+}
+
+fn timeout_failure(backend: DecodeBackend, path: &Path) -> OpenFailure {
+    let msg = format!("timed out waiting for first frame ({backend:?}) from {}", path.display());
+    match backend {
+        DecodeBackend::Cuda | DecodeBackend::Vaapi => OpenFailure::TryNextBackend(msg),
+        DecodeBackend::Software => OpenFailure::Fatal(msg),
+    }
 }
 
 /// Live video player: owns the ffmpeg child, bounded frame channel, and
@@ -310,13 +327,13 @@ impl VideoSource {
                     }
                     return Ok(pair);
                 }
-                Err(OpenFailure::BackendExited(err)) => {
+                Err(OpenFailure::TryNextBackend(err)) => {
                     if debug {
                         eprintln!("hyperemia[debug] video backend={backend:?} failed ({err}); trying next");
                     }
                     last_err = err;
                 }
-                Err(OpenFailure::TimedOut(err)) => return Err(err),
+                Err(OpenFailure::Fatal(err)) => return Err(err),
             }
         }
         Err(last_err)
@@ -339,11 +356,11 @@ impl VideoSource {
             .stdin(Stdio::null());
         let mut child = cmd
             .spawn()
-            .map_err(|e| OpenFailure::TimedOut(format!("cannot spawn ffmpeg ({ffmpeg}): {e}")))?;
+            .map_err(|e| OpenFailure::Fatal(format!("cannot spawn ffmpeg ({ffmpeg}): {e}")))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| OpenFailure::TimedOut("ffmpeg stdout unavailable".to_string()))?;
+            .ok_or_else(|| OpenFailure::Fatal("ffmpeg stdout unavailable".to_string()))?;
         let stderr = child.stderr.take();
         let (tx, rx) = mpsc::sync_channel::<DecodedImage>(QUEUE_CAP);
         let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(RECYCLE_CAP);
@@ -358,7 +375,7 @@ impl VideoSource {
                 reader_loop(stdout, stderr, tx, recycle_rx, width, height, frame_size, color, reader_label);
                 done_flag.store(true, Ordering::Release);
             })
-            .map_err(|e| OpenFailure::TimedOut(format!("cannot spawn video reader: {e}")))?;
+            .map_err(|e| OpenFailure::Fatal(format!("cannot spawn video reader: {e}")))?;
         let source = VideoSource {
             path: path.to_path_buf(),
             width,
@@ -370,16 +387,11 @@ impl VideoSource {
             state: ReaderState { child: Some(child), thread: Some(thread) },
             reader_done,
         };
-        let first = match source.rx.as_ref().unwrap().recv_timeout(FIRST_FRAME_TIMEOUT) {
+        let first = match source.rx.as_ref().unwrap().recv_timeout(first_frame_timeout(backend)) {
             Ok(frame) => frame,
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(OpenFailure::TimedOut(format!(
-                    "timed out waiting for first frame from {}",
-                    source.path.display()
-                )));
-            }
+            Err(RecvTimeoutError::Timeout) => return Err(timeout_failure(backend, &source.path)),
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(OpenFailure::BackendExited(format!(
+                return Err(OpenFailure::TryNextBackend(format!(
                     "ffmpeg ({backend:?}) exited before decoding a frame from {}",
                     source.path.display()
                 )));
@@ -663,5 +675,54 @@ mod tests {
         assert_eq!(h % 2, 0);
         let (w, h) = scale_dims(1, 1, 1920);
         assert_eq!((w, h), (2, 2));
+    }
+
+    #[test]
+    fn hw_timeout_falls_back_while_software_timeout_is_fatal() {
+        let p = Path::new("clip.mp4");
+        assert!(matches!(timeout_failure(DecodeBackend::Cuda, p), OpenFailure::TryNextBackend(_)));
+        assert!(matches!(timeout_failure(DecodeBackend::Vaapi, p), OpenFailure::TryNextBackend(_)));
+        assert!(matches!(timeout_failure(DecodeBackend::Software, p), OpenFailure::Fatal(_)));
+    }
+
+    #[test]
+    fn resolve_nv12_color_covers_all_matrix_and_range_modes() {
+        use Nv12Color::*;
+        assert_eq!(resolve_nv12_color(1920, 1080, "yuv420p", "bt709", "tv"), Bt709Limited);
+        assert_eq!(resolve_nv12_color(1920, 1080, "yuvj420p", "bt709", "pc"), Bt709Full);
+        assert_eq!(resolve_nv12_color(640, 480, "yuv420p", "smpte170m", "tv"), Bt601Limited);
+        assert_eq!(resolve_nv12_color(640, 480, "yuv420p", "smpte170m", "pc"), Bt601Full);
+        assert_eq!(resolve_nv12_color(3840, 2160, "yuv420p", "bt2020nc", "tv"), Bt2020Limited);
+        assert_eq!(resolve_nv12_color(3840, 2160, "yuv420p", "bt2020nc", "pc"), Bt2020Full);
+        assert_eq!(resolve_nv12_color(1920, 1080, "bgra", "unknown", "unknown"), Bt601Limited);
+        assert_eq!(resolve_nv12_color(1920, 1080, "yuv420p", "unknown", "unknown"), Bt709Limited);
+        assert_eq!(resolve_nv12_color(640, 480, "yuv420p", "unknown", "unknown"), Bt601Limited);
+    }
+
+    #[test]
+    fn drop_shuts_down_reader_and_recycles_idempotently() {
+        let (tx, rx) = mpsc::sync_channel::<DecodedImage>(QUEUE_CAP);
+        let (recycle_tx, _recycle_rx) = mpsc::sync_channel::<Vec<u8>>(RECYCLE_CAP);
+        drop(tx);
+        let src = VideoSource {
+            path: PathBuf::from("x"),
+            width: 2,
+            height: 2,
+            fps: 30.0,
+            frame_size: nv12_frame_size(2, 2),
+            rx: Some(rx),
+            recycle_tx,
+            state: ReaderState { child: None, thread: None },
+            reader_done: Arc::new(AtomicBool::new(false)),
+        };
+        for _ in 0..(RECYCLE_CAP + 4) {
+            src.recycle_frame(DecodedImage {
+                width: 2,
+                height: 2,
+                path: "x".into(),
+                data: PixelData::Nv12(vec![0u8; nv12_frame_size(2, 2)], Nv12Color::Bt709Limited),
+            });
+        }
+        drop(src);
     }
 }

@@ -90,6 +90,21 @@ fn nanos_fraction(salt: u64) -> f32 {
     bits as f32 / (1u32 << 24) as f32
 }
 
+/// Live video player paired with its own independent next-frame deadline so
+/// coexisting videos of different rates (e.g. 24fps + 30fps during a
+/// transition) never share a cadence or fast-forward the slower stream.
+struct ActiveVideo {
+    source: crate::modules::video_source::VideoSource,
+    next_due: Instant,
+}
+
+impl ActiveVideo {
+    fn new(source: crate::modules::video_source::VideoSource, now: Instant) -> Self {
+        let next_due = now + source.frame_interval();
+        Self { source, next_due }
+    }
+}
+
 struct Daemon {
     mode: u32,
     pause_count: u64,
@@ -102,9 +117,9 @@ struct Daemon {
     duration_ms: u64,
     fps: u32,
     current: DecodedImage,
-    current_video: Option<crate::modules::video_source::VideoSource>,
+    current_video: Option<ActiveVideo>,
     incoming: Option<DecodedImage>,
-    incoming_video: Option<crate::modules::video_source::VideoSource>,
+    incoming_video: Option<ActiveVideo>,
     playlist: Playlist,
     started: Option<Instant>,
     frozen_elapsed_ms: u64,
@@ -203,8 +218,9 @@ impl Daemon {
         // Open/decode (or spawn video and wait for its first frame) BEFORE
         // mutating any daemon state, so errors leave the wallpaper untouched.
         let (loaded, first_frame) = LoadedSource::open_with_frame(path)?;
+        let now = Instant::now();
         let video = match loaded {
-            LoadedSource::Video(v) => Some(v),
+            LoadedSource::Video(v) => Some(ActiveVideo::new(v, now)),
             LoadedSource::Still(_) => None,
         };
         let (id, name) = self.resolve_effect(effect);
@@ -230,24 +246,31 @@ impl Daemon {
         Ok(format!("ok set {} effect={}", path.display(), self.effect_name))
     }
 
-    /// Non-blocking poll of active video players (at most one frame per player
-    /// so pipe backpressure paces ffmpeg to exact 1.0x speed). Recycles the
-    /// replaced NV12 buffer to avoid per-frame allocations.
-    fn poll_video_frames(&mut self, renderer: &mut Renderer) -> bool {
+    /// Non-blocking poll of active video players: each player pops at most one
+    /// frame only when its own `next_due` deadline is reached, so mixed-fps
+    /// transitions never accelerate the slower stream. Recycles replaced NV12
+    /// buffers and preserves the previous frame if GPU upload rejects malformed
+    /// plane data.
+    fn poll_video_frames(&mut self, renderer: &mut Renderer, now: Instant) -> bool {
         if !self.pause_reasons.is_empty() {
             return false;
         }
         let debug = std::env::var("HYPEREMIA_DEBUG").ok().as_deref() == Some("1");
         let mut changed = false;
         let mut drop_current = false;
-        if let Some(video) = self.current_video.as_mut() {
-            if let Some(frame) = video.poll_next() {
-                renderer.update_image(ImageSlot::A, &frame);
-                let prev = std::mem::replace(&mut self.current, frame);
-                video.recycle_frame(prev);
-                changed = true;
-            } else if video.is_finished() {
-                drop_current = true;
+        if let Some(active) = self.current_video.as_mut() {
+            if consume_due(&mut active.next_due, now, active.source.frame_interval()) {
+                if let Some(frame) = active.source.poll_next() {
+                    if renderer.update_image(ImageSlot::A, &frame) {
+                        let prev = std::mem::replace(&mut self.current, frame);
+                        active.source.recycle_frame(prev);
+                        changed = true;
+                    } else {
+                        active.source.recycle_frame(frame);
+                    }
+                } else if active.source.is_finished() {
+                    drop_current = true;
+                }
             }
         }
         if drop_current {
@@ -257,15 +280,20 @@ impl Daemon {
             self.current_video = None;
         }
         let mut drop_incoming = false;
-        if let Some(video) = self.incoming_video.as_mut() {
-            if let Some(frame) = video.poll_next() {
-                renderer.update_image(ImageSlot::B, &frame);
-                if let Some(prev) = self.incoming.replace(frame) {
-                    video.recycle_frame(prev);
+        if let Some(active) = self.incoming_video.as_mut() {
+            if consume_due(&mut active.next_due, now, active.source.frame_interval()) {
+                if let Some(frame) = active.source.poll_next() {
+                    if renderer.update_image(ImageSlot::B, &frame) {
+                        if let Some(prev) = self.incoming.replace(frame) {
+                            active.source.recycle_frame(prev);
+                        }
+                        changed = true;
+                    } else {
+                        active.source.recycle_frame(frame);
+                    }
+                } else if active.source.is_finished() {
+                    drop_incoming = true;
                 }
-                changed = true;
-            } else if video.is_finished() {
-                drop_incoming = true;
             }
         }
         if drop_incoming {
@@ -277,13 +305,13 @@ impl Daemon {
         changed
     }
 
-    /// Wall-clock interval for video frame pops (independent of transition fps).
-    fn video_frame_interval(&self) -> Duration {
-        match (&self.current_video, &self.incoming_video) {
-            (Some(a), Some(b)) => a.frame_interval().min(b.frame_interval()),
-            (Some(v), None) | (None, Some(v)) => v.frame_interval(),
-            (None, None) => self.frame_interval(),
-        }
+    /// Earliest next-frame deadline across active video players (used to sleep
+    /// `poll` until the next player needs a frame).
+    fn next_video_due(&self) -> Option<Instant> {
+        earliest_due(
+            self.current_video.as_ref().map(|v| v.next_due),
+            self.incoming_video.as_ref().map(|v| v.next_due),
+        )
     }
 
     /// Render params that show the current wallpaper: slot A (which video
@@ -361,8 +389,13 @@ fn handle_command(daemon: &mut Daemon, cmd: Command) -> String {
         Command::Resume { reason } => {
             if daemon.pause_reasons.remove(&reason) {
                 daemon.pause_count = blood_ffi::next_pause_count(daemon.pause_count, blood_ffi::EVENT_RESUME);
-                if daemon.pause_reasons.is_empty() && daemon.mode == blood_ffi::MODE_TRANSITIONING {
-                    daemon.started = Some(Instant::now());
+                if daemon.pause_reasons.is_empty() {
+                    let now = Instant::now();
+                    if daemon.mode == blood_ffi::MODE_TRANSITIONING {
+                        daemon.started = Some(now);
+                    }
+                    if let Some(v) = daemon.current_video.as_mut() { v.next_due = now; }
+                    if let Some(v) = daemon.incoming_video.as_mut() { v.next_due = now; }
                 }
             }
             format!("ok resumed ({})", daemon.pause_reasons.len())
@@ -484,8 +517,9 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         }
         None => (None, black_image()),
     };
+    let init_now = Instant::now();
     let initial_video = match initial_source.take() {
-        Some(LoadedSource::Video(v)) => Some(v),
+        Some(LoadedSource::Video(v)) => Some(ActiveVideo::new(v, init_now)),
         Some(LoadedSource::Still(_)) | None => None,
     };
     let initial_dir = image_arg.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from("."));
@@ -539,7 +573,6 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
     let mut frame_log = FrameLog::new(debug);
     let mut clients: Vec<(UnixStream, String)> = Vec::new();
     let mut next_frame_due = Instant::now();
-    let mut next_video_due = Instant::now() + daemon.video_frame_interval();
     // Final landing: once a transition completes, keep re-rendering the
     // final frame until the renderer reports at least one presented frame.
     let mut pending_final: bool = false;
@@ -550,16 +583,13 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         let paused = !daemon.pause_reasons.is_empty();
         let video_playing = !paused && (daemon.current_video.is_some() || daemon.incoming_video.is_some());
         let frame_interval = daemon.frame_interval();
-        let video_interval = daemon.video_frame_interval();
         let timeout_ms: i32 = if pending_final {
             0
         } else {
-            let next_due = match (video_playing, transitioning && render_active) {
-                (true, true) => Some(next_video_due.min(next_frame_due)),
-                (true, false) => Some(next_video_due),
-                (false, true) => Some(next_frame_due),
-                (false, false) => None,
-            };
+            let next_due = earliest_due(
+                if video_playing { daemon.next_video_due() } else { None },
+                if transitioning && render_active { Some(next_frame_due) } else { None },
+            );
             match next_due {
                 Some(due) => {
                     let now = Instant::now();
@@ -659,9 +689,7 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
                         } else if let Some(incoming) = &daemon.incoming {
                             renderer.set_images(Some(&daemon.current), Some(incoming));
                         }
-                        let now = Instant::now();
-                        next_frame_due = now;
-                        next_video_due = now + daemon.video_frame_interval();
+                        next_frame_due = Instant::now();
                     }
                     r
                 }
@@ -695,10 +723,8 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         // video does zero renders.
         if video_playing {
             let now = Instant::now();
-            let has_player = daemon.current_video.is_some() || daemon.incoming_video.is_some();
-            let uploaded = if has_player && now >= next_video_due {
-                next_video_due = advance_deadline(next_video_due, now, video_interval);
-                daemon.poll_video_frames(&mut renderer)
+            let uploaded = if daemon.next_video_due().is_some_and(|due| now >= due) {
+                daemon.poll_video_frames(&mut renderer, now)
             } else {
                 false
             };
@@ -775,6 +801,26 @@ fn advance_deadline(due: Instant, now: Instant, interval: Duration) -> Instant {
     if next <= now { now + interval } else { next }
 }
 
+/// Earliest deadline among up to two optional timers.
+fn earliest_due(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// If `now >= *due`, advance `*due` by `interval` (drift-free, no burst) and
+/// return true; otherwise leave `*due` untouched and return false.
+fn consume_due(due: &mut Instant, now: Instant, interval: Duration) -> bool {
+    if now >= *due {
+        *due = advance_deadline(*due, now, interval);
+        true
+    } else {
+        false
+    }
+}
+
 /// Decide whether the video-playing branch needs a GPU render pass this tick.
 fn should_render_video_tick(
     uploaded: bool,
@@ -824,5 +870,22 @@ mod tests {
         let late = base + Duration::from_millis(200);
         let reset = advance_deadline(base, late, interval);
         assert_eq!(reset, late + interval);
+    }
+
+    #[test]
+    fn mixed_fps_video_players_advance_on_independent_deadlines() {
+        let base = Instant::now();
+        let interval_24 = Duration::from_secs_f64(1.0 / 24.0);
+        let interval_30 = Duration::from_secs_f64(1.0 / 30.0);
+        let mut due_24 = base + interval_24;
+        let mut due_30 = base + interval_30;
+        let now = base + Duration::from_millis(35);
+        assert_eq!(earliest_due(Some(due_24), Some(due_30)), Some(due_30));
+        let popped_24 = consume_due(&mut due_24, now, interval_24);
+        let popped_30 = consume_due(&mut due_30, now, interval_30);
+        assert!(!popped_24, "24fps player must not be popped at 35ms");
+        assert!(popped_30, "30fps player must be popped at 35ms");
+        assert_eq!(due_24, base + interval_24, "24fps deadline must stay unchanged");
+        assert_eq!(due_30, base + interval_30 + interval_30, "30fps deadline must advance once");
     }
 }
