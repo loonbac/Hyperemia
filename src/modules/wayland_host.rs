@@ -12,6 +12,14 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{Anch
 
 pub const NAMESPACE: &str = "loon:blood-wallpaper";
 
+/// Namespace override per instance (`HYPEREMIA_NAMESPACE`): lets a second
+/// daemon instance (e.g. animated video in the Background layer) coexist
+/// with the static-backdrop one under a different layer-shell namespace,
+/// so compositor layer-rules can tell them apart.
+pub fn namespace() -> String {
+    std::env::var("HYPEREMIA_NAMESPACE").unwrap_or_else(|_| NAMESPACE.to_string())
+}
+
 pub struct OutputSlot {
     pub name: String,
     pub output: Option<WlOutput>,
@@ -137,7 +145,7 @@ impl WaylandHost {
             if slot.surface.is_some() { continue; }
             let surface = compositor.create_surface(&qh, ());
             let Some(output) = slot.output.clone() else { continue };
-            let layer_surface = layer_shell.get_layer_surface(&surface, Some(&output), Layer::Background, NAMESPACE.to_string(), &qh, ());
+            let layer_surface = layer_shell.get_layer_surface(&surface, Some(&output), Layer::Background, namespace(), &qh, ());
             layer_surface.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
             // Ignore exclusive zones of panels/bars so the wallpaper fills the full output.
             layer_surface.set_exclusive_zone(-1);
