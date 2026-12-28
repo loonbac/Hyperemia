@@ -27,7 +27,7 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
   | `src/modules/decode_image.rs` | Decode png/jpeg/webp a RGBA8 y despacho de fuente (still o video NV12) | `load_rgba`, `LoadedSource`, `PixelData`, `SourceKind` |
   | `src/modules/video_source.rs` | Video via ffmpeg pipe NV12 con fallback explicito CUDA/VAAPI/Software, drenado continuo de stderr, contadores de pipe y pool de buffers | `VideoSource`, `DecodeBackend`, `build_ffmpeg_args` |
   | `src/modules/ipc.rs` | Protocolo IPC por socket Unix (una linea por comando) | `parse_command`, `parse_command_with_effects`, `Command` |
-  | `src/modules/ipc_server.rs` | Hilo dedicado IPC (<100ms), wake pipe, carga asincrona de media y reaper de video | `IpcServer`, `SharedControl`, `DaemonEvent`, `MediaReaper`, `PlaylistStep` |
+  | `src/modules/ipc_server.rs` | Hilo dedicado IPC (<100ms), wake pipe, carga asincrona de media y reaper unico de video | `IpcServer`, `SharedControl`, `RenderSnapshot`, `IpcSettings`, `DaemonEvent`, `MediaReaper`, `PlaylistStep` |
   | `src/modules/playlist.rs` | Imagenes de un directorio, next/prev con wraparound (Blood) | `Playlist` |
   | `src/app/run.rs` | Arranque del daemon, modo cliente IPC, loop | `main` |
 

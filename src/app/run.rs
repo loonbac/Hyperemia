@@ -4,7 +4,10 @@
 use crate::modules::blood_ffi;
 use crate::modules::decode_image::{DecodedImage, LoadedSource};
 use crate::modules::ipc::{effect_names, join_line, EFFECT_ALIASES, MAX_FPS, MIN_FPS};
-use crate::modules::ipc_server::{try_claim_for_main, DaemonEvent, IpcServer, MediaReaper, PlaylistStep, SharedControl};
+use crate::modules::ipc_server::{
+    try_claim_for_main, DaemonEvent, IpcServer, IpcSettings, MediaReaper, PlaylistStep,
+    RenderSnapshot, SharedControl,
+};
 use crate::modules::playlist::Playlist;
 use crate::modules::renderer::{ImageSlot, RenderParams, RenderReport, Renderer, EFFECT_FADE};
 use crate::modules::wayland_host::WaylandHost;
@@ -13,6 +16,7 @@ use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CLIENT_VERBS: [&str; 9] = ["set", "next", "prev", "list-effects", "status", "pause", "resume", "duration", "fps"];
@@ -681,20 +685,25 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         }
     }
 
-    let reaper = MediaReaper::start()?;
+    let reaper = Arc::new(MediaReaper::start()?);
     let ipc_server = IpcServer::start(
         &socket,
         SharedControl {
-            mode: daemon.mode,
-            effect_name: daemon.effect_name.clone(),
-            image_path: daemon.current.path.clone(),
-            duration_ms: daemon.duration_ms,
-            fps: daemon.fps,
-            pause_reasons: daemon.pause_reasons.clone(),
-            outputs_playlist: daemon.playlist.files.len(),
-            load_generation: 0,
+            render: RenderSnapshot {
+                mode: daemon.mode,
+                effect_name: daemon.effect_name.clone(),
+                image_path: daemon.current.path.clone(),
+                outputs_playlist: daemon.playlist.files.len(),
+            },
+            ipc: IpcSettings {
+                duration_ms: daemon.duration_ms,
+                fps: daemon.fps,
+                pause_reasons: daemon.pause_reasons.clone(),
+                load_generation: 0,
+            },
         },
         known_blood_effects(),
+        Arc::clone(&reaper),
     )?;
 
     let debug = std::env::var("HYPEREMIA_DEBUG").ok().as_deref() == Some("1");

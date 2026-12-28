@@ -92,37 +92,52 @@ impl Drop for WakePipe {
     }
 }
 
-/// Snapshot of daemon metadata read by the IPC thread to answer fast commands
-/// without touching or waiting on the render loop. Lock is held only for
-/// nanoseconds (never across I/O, Wayland, Vulkan, or ffmpeg).
+/// Render-loop-owned metadata published to the IPC thread via
+/// `IpcServer::sync_render_state`. Never mutated by the IPC thread.
 #[derive(Clone, Debug)]
-pub struct SharedControl {
+pub struct RenderSnapshot {
     pub mode: u32,
     pub effect_name: String,
     pub image_path: String,
+    pub outputs_playlist: usize,
+}
+
+/// IPC-thread-owned fast control settings (propagated to the main render loop
+/// through `DaemonEvent`). Never mutated by the render loop.
+#[derive(Clone, Debug)]
+pub struct IpcSettings {
     pub duration_ms: u64,
     pub fps: u32,
     pub pause_reasons: BTreeSet<String>,
-    pub outputs_playlist: usize,
     pub load_generation: u64,
+}
+
+/// Shared state between the IPC thread and render loop with explicit ownership
+/// split: `render` is written only by the main loop (`sync_render_state`),
+/// while `ipc` is written only by the IPC thread. Lock is held for nanoseconds
+/// only (never across I/O, Wayland, Vulkan, or ffmpeg).
+#[derive(Clone, Debug)]
+pub struct SharedControl {
+    pub render: RenderSnapshot,
+    pub ipc: IpcSettings,
 }
 
 impl SharedControl {
     pub fn status_line(&self) -> String {
-        let paused = if self.pause_reasons.is_empty() {
+        let paused = if self.ipc.pause_reasons.is_empty() {
             "none".to_string()
         } else {
-            self.pause_reasons.iter().cloned().collect::<Vec<_>>().join(",")
+            self.ipc.pause_reasons.iter().cloned().collect::<Vec<_>>().join(",")
         };
         format!(
             "ok mode={} effect={} image={} duration_ms={} paused={} fps={} outputs_playlist={}",
-            if self.mode == blood_ffi::MODE_TRANSITIONING { "transitioning" } else { "idle" },
-            self.effect_name,
-            self.image_path,
-            self.duration_ms,
+            if self.render.mode == blood_ffi::MODE_TRANSITIONING { "transitioning" } else { "idle" },
+            self.render.effect_name,
+            self.render.image_path,
+            self.ipc.duration_ms,
             paused,
-            self.fps,
-            self.outputs_playlist,
+            self.ipc.fps,
+            self.render.outputs_playlist,
         )
     }
 }
@@ -238,17 +253,16 @@ impl Drop for MediaReaper {
 }
 
 /// Handle owned by the main render loop to poll wakeups, drain IPC events,
-/// and update the shared status snapshot.
+/// and publish render-side metadata to `SharedControl`.
 pub struct IpcServer {
     main_wake: Arc<WakePipe>,
-    event_rx: Receiver<DaemonEvent>,
+    event_rx: Option<Receiver<DaemonEvent>>,
     control: Arc<Mutex<SharedControl>>,
+    reaper: Arc<MediaReaper>,
     shutdown: Arc<AtomicBool>,
     ipc_wake: Arc<WakePipe>,
     ipc_thread: Option<JoinHandle<()>>,
     loader_thread: Option<JoinHandle<()>>,
-    reaper_tx: Option<Sender<VideoSource>>,
-    reaper_thread: Option<JoinHandle<()>>,
 }
 
 impl IpcServer {
@@ -256,6 +270,7 @@ impl IpcServer {
         socket: &Path,
         initial: SharedControl,
         known_effects: Vec<String>,
+        reaper: Arc<MediaReaper>,
     ) -> Result<Self, String> {
         if socket.exists() {
             let _ = std::fs::remove_file(socket);
@@ -273,25 +288,23 @@ impl IpcServer {
         let control = Arc::new(Mutex::new(initial));
         let (event_tx, event_rx) = mpsc::channel::<DaemonEvent>();
         let (load_tx, load_rx) = mpsc::channel::<LoadJob>();
-        let (reaper_tx, reaper_rx) = mpsc::channel::<VideoSource>();
-
-        let reaper_thread = thread::Builder::new()
-            .name("hyperemia-ipc-reaper".into())
-            .spawn(move || {
-                while let Ok(v) = reaper_rx.recv() {
-                    drop(v);
-                }
-            })
-            .map_err(|e| format!("cannot spawn ipc reaper: {e}"))?;
 
         let loader_control = Arc::clone(&control);
         let loader_event_tx = event_tx.clone();
         let loader_wake = Arc::clone(&main_wake);
-        let loader_reaper = reaper_tx.clone();
+        let loader_reaper = Arc::clone(&reaper);
+        let loader_shutdown = Arc::clone(&shutdown);
         let loader_thread = thread::Builder::new()
             .name("hyperemia-loader".into())
             .spawn(move || {
-                loader_loop(load_rx, loader_control, loader_event_tx, loader_wake, loader_reaper);
+                loader_loop(
+                    load_rx,
+                    loader_shutdown,
+                    loader_control,
+                    loader_event_tx,
+                    loader_wake,
+                    loader_reaper,
+                );
             })
             .map_err(|e| format!("cannot spawn loader thread: {e}"))?;
 
@@ -318,14 +331,13 @@ impl IpcServer {
 
         Ok(Self {
             main_wake,
-            event_rx,
+            event_rx: Some(event_rx),
             control,
+            reaper,
             shutdown,
             ipc_wake,
             ipc_thread: Some(ipc_thread),
             loader_thread: Some(loader_thread),
-            reaper_tx: Some(reaper_tx),
-            reaper_thread: Some(reaper_thread),
         })
     }
 
@@ -338,11 +350,11 @@ impl IpcServer {
     }
 
     pub fn try_recv(&self) -> Option<DaemonEvent> {
-        self.event_rx.try_recv().ok()
+        self.event_rx.as_ref()?.try_recv().ok()
     }
 
     pub fn latest_generation(&self) -> u64 {
-        self.control.lock().map(|g| g.load_generation).unwrap_or(0)
+        read_load_generation(&self.control)
     }
 
     pub fn sync_render_state(
@@ -353,12 +365,12 @@ impl IpcServer {
         outputs_playlist: usize,
     ) {
         if let Ok(mut g) = self.control.lock() {
-            g.mode = mode;
-            g.effect_name.clear();
-            g.effect_name.push_str(effect_name);
-            g.image_path.clear();
-            g.image_path.push_str(image_path);
-            g.outputs_playlist = outputs_playlist;
+            g.render.mode = mode;
+            g.render.effect_name.clear();
+            g.render.effect_name.push_str(effect_name);
+            g.render.image_path.clear();
+            g.render.image_path.push_str(image_path);
+            g.render.outputs_playlist = outputs_playlist;
         }
     }
 }
@@ -367,14 +379,23 @@ impl Drop for IpcServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.ipc_wake.notify();
+        // Close the main-loop event channel before joining `loader_thread` so
+        // any in-flight `reply_rx.recv_timeout(2s)` wakes immediately with
+        // Disconnected instead of stalling daemon exit.
+        if let Some(rx) = self.event_rx.take() {
+            while let Ok(ev) = rx.try_recv() {
+                if let DaemonEvent::ApplyMedia { loaded, .. } = ev {
+                    if let LoadedSource::Video(v) = *loaded {
+                        self.reaper.reap(v);
+                    }
+                }
+            }
+            drop(rx);
+        }
         if let Some(t) = self.ipc_thread.take() {
             let _ = t.join();
         }
         if let Some(t) = self.loader_thread.take() {
-            let _ = t.join();
-        }
-        self.reaper_tx = None;
-        if let Some(t) = self.reaper_thread.take() {
             let _ = t.join();
         }
     }
@@ -535,7 +556,7 @@ fn dispatch_client_line(
         }
         Command::Duration { ms } => {
             if let Ok(mut g) = control.lock() {
-                g.duration_ms = ms;
+                g.ipc.duration_ms = ms;
             }
             let _ = event_tx.send(DaemonEvent::SetDuration { ms });
             main_wake.notify();
@@ -543,7 +564,7 @@ fn dispatch_client_line(
         }
         Command::Fps { fps } => {
             if let Ok(mut g) = control.lock() {
-                g.fps = fps;
+                g.ipc.fps = fps;
             }
             let _ = event_tx.send(DaemonEvent::SetFps { fps });
             main_wake.notify();
@@ -552,8 +573,8 @@ fn dispatch_client_line(
         Command::Pause { reason } => {
             let (inserted, count) = match control.lock() {
                 Ok(mut g) => {
-                    let ins = g.pause_reasons.insert(reason.clone());
-                    (ins, g.pause_reasons.len())
+                    let ins = g.ipc.pause_reasons.insert(reason.clone());
+                    (ins, g.ipc.pause_reasons.len())
                 }
                 Err(_) => {
                     write_reply_and_close(stream, "error: control state poisoned");
@@ -569,8 +590,8 @@ fn dispatch_client_line(
         Command::Resume { reason } => {
             let (removed, count) = match control.lock() {
                 Ok(mut g) => {
-                    let rem = g.pause_reasons.remove(&reason);
-                    (rem, g.pause_reasons.len())
+                    let rem = g.ipc.pause_reasons.remove(&reason);
+                    (rem, g.ipc.pause_reasons.len())
                 }
                 Err(_) => {
                     write_reply_and_close(stream, "error: control state poisoned");
@@ -602,34 +623,42 @@ fn dispatch_client_line(
     }
 }
 
-fn next_generation(control: &Arc<Mutex<SharedControl>>) -> u64 {
+fn next_generation(control: &Mutex<SharedControl>) -> u64 {
     match control.lock() {
         Ok(mut g) => {
-            g.load_generation = g.load_generation.wrapping_add(1).max(1);
-            g.load_generation
+            g.ipc.load_generation = g.ipc.load_generation.wrapping_add(1).max(1);
+            g.ipc.load_generation
         }
         Err(_) => 1,
     }
 }
 
-fn current_generation(control: &Arc<Mutex<SharedControl>>) -> u64 {
-    control.lock().map(|g| g.load_generation).unwrap_or(0)
+fn read_load_generation(control: &Mutex<SharedControl>) -> u64 {
+    control.lock().map(|g| g.ipc.load_generation).unwrap_or(0)
 }
 
 fn loader_loop(
     rx: Receiver<LoadJob>,
+    shutdown: Arc<AtomicBool>,
     control: Arc<Mutex<SharedControl>>,
     event_tx: Sender<DaemonEvent>,
     main_wake: Arc<WakePipe>,
-    reaper_tx: Sender<VideoSource>,
+    reaper: Arc<MediaReaper>,
 ) {
     while let Ok(job) = rx.recv() {
+        if shutdown.load(Ordering::Acquire) {
+            let stream = match job {
+                LoadJob::SetPath { stream, .. } | LoadJob::StepPlaylist { stream, .. } => stream,
+            };
+            write_reply_and_close(stream, "error: daemon shutting down");
+            continue;
+        }
         let (stream, generation, path, effect) = match job {
             LoadJob::SetPath { stream, generation, path, effect } => {
                 (stream, generation, path, effect)
             }
             LoadJob::StepPlaylist { stream, generation, direction } => {
-                if generation < current_generation(&control) {
+                if generation < read_load_generation(&control) {
                     write_reply_and_close(stream, "error: superseded by newer command");
                     continue;
                 }
@@ -671,7 +700,11 @@ fn loader_loop(
             }
         };
 
-        if generation < current_generation(&control) {
+        if shutdown.load(Ordering::Acquire) {
+            write_reply_and_close(stream, "error: daemon shutting down");
+            continue;
+        }
+        if generation < read_load_generation(&control) {
             write_reply_and_close(stream, "error: superseded by newer command");
             continue;
         }
@@ -684,9 +717,16 @@ fn loader_loop(
             }
         };
 
-        if generation < current_generation(&control) {
+        if shutdown.load(Ordering::Acquire) {
             if let LoadedSource::Video(v) = loaded {
-                let _ = reaper_tx.send(v);
+                reaper.reap(v);
+            }
+            write_reply_and_close(stream, "error: daemon shutting down");
+            continue;
+        }
+        if generation < read_load_generation(&control) {
+            if let LoadedSource::Video(v) = loaded {
+                reaper.reap(v);
             }
             write_reply_and_close(stream, "error: superseded by newer command");
             continue;
@@ -694,18 +734,20 @@ fn loader_loop(
 
         let claim = Arc::new(Mutex::new(ApplyClaim::Pending));
         let (reply_tx, reply_rx) = mpsc::sync_channel::<String>(1);
-        if event_tx
-            .send(DaemonEvent::ApplyMedia {
-                generation,
-                path,
-                effect,
-                loaded: Box::new(loaded),
-                first_frame: Box::new(first_frame),
-                claim: Arc::clone(&claim),
-                reply: reply_tx,
-            })
-            .is_err()
-        {
+        if let Err(err) = event_tx.send(DaemonEvent::ApplyMedia {
+            generation,
+            path,
+            effect,
+            loaded: Box::new(loaded),
+            first_frame: Box::new(first_frame),
+            claim: Arc::clone(&claim),
+            reply: reply_tx,
+        }) {
+            if let DaemonEvent::ApplyMedia { loaded, .. } = err.0 {
+                if let LoadedSource::Video(v) = *loaded {
+                    reaper.reap(v);
+                }
+            }
             write_reply_and_close(stream, "error: daemon shutting down");
             continue;
         }
@@ -753,22 +795,31 @@ mod tests {
 
     fn base_control() -> SharedControl {
         SharedControl {
-            mode: blood_ffi::MODE_IDLE,
-            effect_name: "fade".into(),
-            image_path: "/tmp/test.mp4".into(),
-            duration_ms: 1500,
-            fps: 30,
-            pause_reasons: BTreeSet::new(),
-            outputs_playlist: 5,
-            load_generation: 0,
+            render: RenderSnapshot {
+                mode: blood_ffi::MODE_IDLE,
+                effect_name: "fade".into(),
+                image_path: "/tmp/test.mp4".into(),
+                outputs_playlist: 5,
+            },
+            ipc: IpcSettings {
+                duration_ms: 1500,
+                fps: 30,
+                pause_reasons: BTreeSet::new(),
+                load_generation: 0,
+            },
         }
+    }
+
+    fn start_test_server(sock: &Path) -> IpcServer {
+        let effects: Vec<String> = effect_names().into_iter().map(String::from).collect();
+        let reaper = Arc::new(MediaReaper::start().expect("start reaper"));
+        IpcServer::start(sock, base_control(), effects, reaper).expect("start ipc server")
     }
 
     #[test]
     fn fast_ipc_commands_respond_under_100ms_even_when_main_loop_is_stalled() {
         let sock = test_socket("fast");
-        let effects: Vec<String> = effect_names().into_iter().map(String::from).collect();
-        let server = IpcServer::start(&sock, base_control(), effects).expect("start ipc server");
+        let server = start_test_server(&sock);
 
         // Deliberately DO NOT drain `server.try_recv()` (simulating a blocked
         // render loop): fast commands must still reply well under 100ms.
@@ -821,8 +872,7 @@ mod tests {
     #[test]
     fn half_open_client_never_blocks_other_ipc_clients() {
         let sock = test_socket("halfopen");
-        let effects: Vec<String> = effect_names().into_iter().map(String::from).collect();
-        let server = IpcServer::start(&sock, base_control(), effects).expect("start ipc server");
+        let server = start_test_server(&sock);
 
         // Open a client that connects and never writes a newline.
         let _stalled = UnixStream::connect(&sock).expect("connect stalled client");
@@ -850,14 +900,53 @@ mod tests {
     #[test]
     fn set_preserves_decoder_diagnostics_instead_of_generic_preflight() {
         let sock = test_socket("diag");
-        let effects: Vec<String> = effect_names().into_iter().map(String::from).collect();
-        let server = IpcServer::start(&sock, base_control(), effects).expect("start ipc server");
+        let server = start_test_server(&sock);
 
         let (reply, _) = send_cmd(&sock, "set /tmp/does-not-exist-hyperemia.txt fade");
         assert!(reply.starts_with("error:"), "expected error prefix, got: {reply}");
         assert!(reply.contains("unsupported file type"), "expected decoder diagnostic, got: {reply}");
 
         drop(server);
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn drop_aborts_in_flight_and_queued_loader_jobs_without_waiting_for_timeout() {
+        let sock = test_socket("shutdown");
+        let server = start_test_server(&sock);
+
+        // Queue several `next` requests with no main loop consuming events so
+        // the loader blocks on `ResolvePlaylist` reply_rx.recv_timeout(2s).
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            let mut s = UnixStream::connect(&sock).expect("connect ipc socket");
+            s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            s.write_all(b"next\n").unwrap();
+            let _ = s.shutdown(Shutdown::Write);
+            clients.push(s);
+        }
+        // Let the IPC thread accept and queue all 3 jobs onto the loader.
+        thread::sleep(Duration::from_millis(50));
+
+        // Dropping IpcServer must close event_rx + signal shutdown so drop
+        // returns well under the 2000ms MAIN_LOOP_MEDIA_TIMEOUT.
+        let t0 = Instant::now();
+        drop(server);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "IpcServer::drop stalled for {elapsed:?} waiting on queued loader jobs"
+        );
+
+        for mut s in clients {
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            let trimmed = out.trim();
+            assert!(
+                trimmed.starts_with("error:"),
+                "queued client during shutdown must get error reply, got: {trimmed:?}"
+            );
+        }
         let _ = std::fs::remove_file(&sock);
     }
 }
