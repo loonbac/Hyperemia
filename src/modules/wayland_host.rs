@@ -139,6 +139,8 @@ impl WaylandHost {
             let Some(output) = slot.output.clone() else { continue };
             let layer_surface = layer_shell.get_layer_surface(&surface, Some(&output), Layer::Background, NAMESPACE.to_string(), &qh, ());
             layer_surface.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+            // Ignore exclusive zones of panels/bars so the wallpaper fills the full output.
+            layer_surface.set_exclusive_zone(-1);
             layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
             layer_surface.set_size(0, 0);
             surface.commit();
