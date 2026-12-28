@@ -3,7 +3,7 @@
 
 use crate::modules::blood_ffi;
 use crate::modules::decode_image::{DecodedImage, LoadedSource};
-use crate::modules::ipc::{effect_names, parse_command, Command, EFFECT_ALIASES, MAX_FPS, MIN_FPS};
+use crate::modules::ipc::{effect_names, join_line, parse_command, Command, EFFECT_ALIASES, MAX_FPS, MIN_FPS};
 use crate::modules::playlist::Playlist;
 use crate::modules::renderer::{ImageSlot, RenderParams, RenderReport, Renderer, EFFECT_FADE};
 use crate::modules::wayland_host::WaylandHost;
@@ -417,7 +417,7 @@ pub fn main() -> i32 {
 
     if let Some(first) = args.first() {
         if CLIENT_VERBS.contains(&first.as_str()) {
-            return run_client(&socket, &args.join(" "));
+            return run_client(&socket, &join_line(&args));
         }
     }
 

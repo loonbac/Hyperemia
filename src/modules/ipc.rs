@@ -24,10 +24,47 @@ pub enum Command {
 pub const MIN_FPS: u32 = 1;
 pub const MAX_FPS: u32 = 240;
 
+/// Split a command line honoring double-quoted segments (with backslash
+/// escapes inside quotes), so paths containing spaces survive as one token.
+pub fn split_line(line: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => { in_quotes = !in_quotes; has_token = true; }
+            '\\' if in_quotes => {
+                if let Some(n) = chars.next() { cur.push(n); }
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token { parts.push(std::mem::take(&mut cur)); has_token = false; }
+            }
+            _ => { cur.push(c); has_token = true; }
+        }
+    }
+    if has_token { parts.push(cur); }
+    parts
+}
+
+/// Inverse of split_line: quote any part that needs it. The client sends
+/// argv joined through here so paths with spaces stay one token.
+pub fn join_line(parts: &[String]) -> String {
+    parts.iter().map(|p| {
+        if p.is_empty() || p.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
+            format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""))
+        } else {
+            p.clone()
+        }
+    }).collect::<Vec<_>>().join(" ")
+}
+
 pub fn parse_command(line: &str) -> Result<Command, String> {
-    let mut parts = line.split_whitespace();
+    let mut parts = split_line(line).into_iter();
     let verb = parts.next().ok_or("empty command")?;
-    match verb {
+    match verb.as_str() {
         "set" => {
             let path = parts.next().ok_or("set requires an image path")?.to_string();
             let effect = parts.next().map(|s| s.to_string());
@@ -108,6 +145,19 @@ mod tests {
                 Command::Set { path: "/tmp/a.png".into(), effect: Some(alias.into()) }
             );
         }
+    }
+
+    #[test]
+    fn parses_quoted_paths_with_spaces() {
+        assert_eq!(
+            parse_command("set \"/tmp/rikka sleeping.mp4\" fade").unwrap(),
+            Command::Set { path: "/tmp/rikka sleeping.mp4".into(), effect: Some("fade".into()) }
+        );
+        let line = join_line(&["set".into(), "/tmp/rikka sleeping.mp4".into(), "fade".into()]);
+        assert_eq!(
+            parse_command(&line).unwrap(),
+            Command::Set { path: "/tmp/rikka sleeping.mp4".into(), effect: Some("fade".into()) }
+        );
     }
 
     #[test]
