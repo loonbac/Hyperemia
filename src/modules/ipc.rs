@@ -82,8 +82,8 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         "prev" => Ok(Command::Prev),
         "list-effects" => Ok(Command::ListEffects),
         "status" => Ok(Command::Status),
-        "pause" => Ok(Command::Pause { reason: parts.next().unwrap_or("user").to_string() }),
-        "resume" => Ok(Command::Resume { reason: parts.next().unwrap_or("user").to_string() }),
+        "pause" => Ok(Command::Pause { reason: parts.next().unwrap_or_else(|| "user".to_string()) }),
+        "resume" => Ok(Command::Resume { reason: parts.next().unwrap_or_else(|| "user".to_string()) }),
         "duration" => {
             let raw = parts.next().ok_or("duration requires milliseconds")?;
             let ms: u64 = raw.parse().map_err(|_| format!("invalid duration: {raw}"))?;
