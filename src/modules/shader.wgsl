@@ -8,12 +8,17 @@ struct Uniforms {
     b_size: vec2<f32>,
     wave_scale: vec2<f32>,
     center: vec2<f32>,
+    // x = slot A mode, y = slot B mode (0 = RGBA, 1/2 = BT.709 lim/full, 3/4 = BT.601 lim/full, 5/6 = BT.2020 lim/full)
+    color_mode: vec2<u32>,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var tex_a: texture_2d<f32>;
 @group(0) @binding(2) var tex_b: texture_2d<f32>;
 @group(0) @binding(3) var sam: sampler;
+// NV12 video slots: luma (R8) and interleaved chroma (Rg8) planes.
+@group(0) @binding(4) var tex_a_uv: texture_2d<f32>;
+@group(0) @binding(5) var tex_b_uv: texture_2d<f32>;
 
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
@@ -28,6 +33,48 @@ fn vs(@builtin(vertex_index) i: u32) -> VertexOut {
     out.pos = vec4<f32>(x, y, 0.0, 1.0);
     out.uv = vec2<f32>(x * 0.5 + 0.5, 1.0 - (y * 0.5 + 0.5));
     return out;
+}
+
+// BT.709 limited-range (tv) YUV -> linear sRGB. NV12 planes sampled with
+// textureSample use normalized coordinates; the chroma plane is half size
+// so it is sampled with the same normalized UV. The target is an sRGB
+// surface, which re-encodes the linear result on write, matching an
+// Rgba8UnormSrgb still sampled through an sRGB view.
+fn nv12_to_linear(uv: vec2<f32>, luma: texture_2d<f32>, chroma: texture_2d<f32>, mode: u32) -> vec4<f32> {
+    let y = textureSample(luma, sam, uv).r;
+    let c = textureSample(chroma, sam, uv).rg;
+    let full = (mode == 2u) || (mode == 4u) || (mode == 6u);
+    let yy = select((y - 16.0 / 255.0) * (255.0 / 219.0), y, full);
+    let uu = select((c.r - 128.0 / 255.0) * (255.0 / 224.0), c.r - 128.0 / 255.0, full);
+    let vv = select((c.g - 128.0 / 255.0) * (255.0 / 224.0), c.g - 128.0 / 255.0, full);
+    let is601 = (mode == 3u) || (mode == 4u);
+    let is2020 = (mode == 5u) || (mode == 6u);
+    let r_enc = yy + select(select(1.5748, 1.4746, is2020), 1.4020, is601) * vv;
+    let g_enc = yy - select(select(0.1873, 0.16455, is2020), 0.344136, is601) * uu - select(select(0.4681, 0.57135, is2020), 0.714136, is601) * vv;
+    let b_enc = yy + select(select(1.8556, 1.8814, is2020), 1.7720, is601) * uu;
+    let enc = clamp(vec3<f32>(r_enc, g_enc, b_enc), vec3<f32>(0.0), vec3<f32>(1.0));
+    // Decode exact sRGB transfer to linear so the sRGB target re-encodes
+    // identically to an Rgba8UnormSrgb still (also avoids pow(0.0, ...)).
+    let lin = select(
+        enc / 12.92,
+        pow((enc + 0.055) / 1.055, vec3<f32>(2.4)),
+        enc > vec3<f32>(0.04045),
+    );
+    return vec4<f32>(lin, 1.0);
+}
+
+fn sample_a(uv: vec2<f32>) -> vec4<f32> {
+    if (u.color_mode.x != 0u) {
+        return nv12_to_linear(cover_uv(uv, u.a_size), tex_a, tex_a_uv, u.color_mode.x);
+    }
+    return textureSample(tex_a, sam, cover_uv(uv, u.a_size));
+}
+
+fn sample_b(uv: vec2<f32>) -> vec4<f32> {
+    if (u.color_mode.y != 0u) {
+        return nv12_to_linear(cover_uv(uv, u.b_size), tex_b, tex_b_uv, u.color_mode.y);
+    }
+    return textureSample(tex_b, sam, cover_uv(uv, u.b_size));
 }
 
 fn cover_uv(uv: vec2<f32>, tex_size: vec2<f32>) -> vec2<f32> {
@@ -114,8 +161,14 @@ fn disc_dist(uv: vec2<f32>, center: vec2<f32>) -> f32 {
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
     let p = clamp(u.progress, 0.0, 1.0);
-    let a = textureSample(tex_a, sam, cover_uv(uv, u.a_size));
-    var b_uv = cover_uv(uv, u.b_size);
+    // Steady-state fast paths: avoid sampling both slots when only one is visible.
+    if (u.effect == 0u && p <= 0.0) {
+        return sample_a(uv);
+    }
+    if ((u.effect == 0u || u.effect == 7u) && p >= 1.0) {
+        return sample_b(uv);
+    }
+    let a = sample_a(uv);
     var revealed = true;
     var direct_mix = false;
 
@@ -149,7 +202,7 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
         case 8u { // simple: quantized mix (approximates per-byte step 2)
             let pq = floor(p * 127.0 + 0.5) / 127.0;
             direct_mix = true;
-            return mix(a, textureSample(tex_b, sam, b_uv), pq);
+            return mix(a, sample_b(uv), pq);
         }
         case 9u { // outer: reverse disc, outside pixels revealed
             let far = farthest_aspect_dist(u.center);
@@ -161,10 +214,10 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     if (direct_mix) {
-        return mix(a, textureSample(tex_b, sam, b_uv), p);
+        return mix(a, sample_b(uv), p);
     }
     if (revealed) {
-        return textureSample(tex_b, sam, b_uv);
+        return sample_b(uv);
     }
     return a;
 }

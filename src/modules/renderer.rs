@@ -1,7 +1,11 @@
 //! wgpu host: one device, one surface per output, two texture slots
 //! (outgoing / incoming). Idle means no renders happen at all.
+//! Stills are uploaded as an Rgba8UnormSrgb texture (gamma-encoded sampling,
+//! identical to before). Video frames arrive as NV12 (BT.709 limited range)
+//! and are uploaded as two planes (R8 luma + Rg8 chroma) sampled by the shader
+//! and converted to linear sRGB before the srgb target encodes them.
 
-use crate::modules::decode_image::DecodedImage;
+use crate::modules::decode_image::{DecodedImage, Nv12Color, PixelData};
 use std::ffi::c_void;
 
 pub const EFFECT_FADE: u32 = 0;
@@ -35,6 +39,8 @@ struct Uniforms {
     b_size: [f32; 2],
     wave_scale: [f32; 2],
     center: [f32; 2],
+    // x = slot A color mode, y = slot B color mode (0 = RGBA, 1..6 = NV12 matrix/range)
+    color_mode: [u32; 2],
 }
 
 struct Slot {
@@ -87,10 +93,36 @@ pub enum ImageSlot {
     B,
 }
 
+/// Explicit GPU texture ownership for a wallpaper slot: either a single
+/// RGBA8 sRGB still or an NV12 (R8 luma + Rg8 chroma) video pair.
+enum SlotTextures {
+    Rgba(wgpu::Texture),
+    Nv12 { y: wgpu::Texture, uv: wgpu::Texture, color: Nv12Color },
+}
+
 struct TextureSlot {
-    texture: wgpu::Texture,
     width: u32,
     height: u32,
+    textures: SlotTextures,
+}
+
+impl TextureSlot {
+    fn color_mode(&self) -> u32 {
+        match &self.textures {
+            SlotTextures::Rgba(_) => 0,
+            SlotTextures::Nv12 { color, .. } => *color as u32,
+        }
+    }
+
+    /// Primary and chroma textures bound to the shader layout. For RGBA stills
+    /// the primary texture is also bound as a harmless dummy chroma view
+    /// (never sampled because `u.is_nv12` is 0.0 for that slot).
+    fn bind_textures(&self) -> (&wgpu::Texture, &wgpu::Texture) {
+        match &self.textures {
+            SlotTextures::Rgba(rgba) => (rgba, rgba),
+            SlotTextures::Nv12 { y, uv, .. } => (y, uv),
+        }
+    }
 }
 
 pub struct Renderer {
@@ -111,30 +143,76 @@ pub struct Renderer {
     pub reconfigure_count: u64,
 }
 
-fn write_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, img: &DecodedImage) {
-    let size = wgpu::Extent3d { width: img.width.max(1), height: img.height.max(1), depth_or_array_layers: 1 };
+const RGBA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const LUMA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+const CHROMA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
+
+/// Write an RGBA8 still into an Rgba8UnormSrgb texture (unchanged behavior).
+fn write_rgba_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, img: &DecodedImage) {
+    let (w, h) = (img.width.max(1), img.height.max(1));
     queue.write_texture(
-        wgpu::ImageCopyTexture { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        &img.rgba,
-        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(img.width.max(1) * 4), rows_per_image: Some(img.height.max(1)) },
-        size,
+        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        img.rgba(),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
 }
 
-fn make_texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &DecodedImage) -> wgpu::Texture {
-    let size = wgpu::Extent3d { width: img.width.max(1), height: img.height.max(1), depth_or_array_layers: 1 };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("hyperemia-image"),
-        size,
+/// Upload an NV12 frame into its Y (R8) and UV (Rg8) plane textures.
+fn write_nv12_planes(queue: &wgpu::Queue, y: &wgpu::Texture, uv: &wgpu::Texture, img: &DecodedImage) {
+    let (w, h) = (img.width.max(1), img.height.max(1));
+    let PixelData::Nv12(bytes, _) = &img.data else { return };
+    let y_len = (w * h) as usize;
+    let Some(y_bytes) = bytes.get(..y_len) else { return };
+    // Y plane: w*h bytes, one byte per pixel.
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture: y, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        y_bytes,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: Some(h) },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    // UV plane: interleaved U/V pairs, one RG8 texel per 2x2 block.
+    let (cw, ch) = ((w / 2).max(1), (h / 2).max(1));
+    let uv_len = (cw * ch * 2) as usize;
+    if let Some(uv_bytes) = bytes.get(y_len..y_len + uv_len) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: uv, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            uv_bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(cw * 2), rows_per_image: Some(ch) },
+            wgpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 },
+        );
+    }
+}
+
+fn create_texture(device: &wgpu::Device, label: &str, width: u32, height: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
-    write_texture(queue, &texture, img);
-    texture
+    })
+}
+
+fn make_slot_texture(device: &wgpu::Device, queue: &wgpu::Queue, img: &DecodedImage) -> TextureSlot {
+    let (w, h) = (img.width.max(1), img.height.max(1));
+    let textures = match &img.data {
+        PixelData::Rgba(_) => {
+            let texture = create_texture(device, "hyperemia-image", w, h, RGBA_FORMAT);
+            write_rgba_texture(queue, &texture, img);
+            SlotTextures::Rgba(texture)
+        }
+        PixelData::Nv12(_, color) => {
+            let y = create_texture(device, "hyperemia-y", w, h, LUMA_FORMAT);
+            let uv = create_texture(device, "hyperemia-uv", (w / 2).max(1), (h / 2).max(1), CHROMA_FORMAT);
+            write_nv12_planes(queue, &y, &uv, img);
+            SlotTextures::Nv12 { y, uv, color: *color }
+        }
+    };
+    TextureSlot { width: w, height: h, textures }
 }
 
 impl Renderer {
@@ -171,6 +249,8 @@ impl Renderer {
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -297,45 +377,38 @@ impl Renderer {
     }
 
     pub fn set_images(&mut self, a: Option<&DecodedImage>, b: Option<&DecodedImage>) {
-        self.tex_a = a.map(|img| {
-            let texture = make_texture(&self.device, &self.queue, img);
-            TextureSlot { texture, width: img.width.max(1), height: img.height.max(1) }
-        });
-        self.tex_b = b.map(|img| {
-            let texture = make_texture(&self.device, &self.queue, img);
-            TextureSlot { texture, width: img.width.max(1), height: img.height.max(1) }
-        });
+        self.tex_a = a.map(|img| make_slot_texture(&self.device, &self.queue, img));
+        self.tex_b = b.map(|img| make_slot_texture(&self.device, &self.queue, img));
         for slot in &mut self.slots { slot.bind_group = None; }
     }
 
-    /// Upload one video frame into the existing texture for `which` slot when
-    /// its dimensions match (no bind-group recreation); recreate only on size
-    /// change. Keeps set_images intact for stills and transition setup.
+    /// Upload one frame into the existing slot textures when dimensions and
+    /// pixel layout match (no bind-group recreation); recreate only on size or
+    /// kind change. Stills stay RGBA; video frames are NV12 Y+UV planes.
     pub fn update_image(&mut self, which: ImageSlot, img: &DecodedImage) {
         let (w, h) = (img.width.max(1), img.height.max(1));
-        let mut recreated = false;
-        let existing_matches = match which {
-            ImageSlot::A => matches!(&self.tex_a, Some(t) if t.width == w && t.height == h),
-            ImageSlot::B => matches!(&self.tex_b, Some(t) if t.width == w && t.height == h),
+        let target = match which {
+            ImageSlot::A => &mut self.tex_a,
+            ImageSlot::B => &mut self.tex_b,
         };
-        if existing_matches {
-            let ts = match which {
-                ImageSlot::A => self.tex_a.as_ref(),
-                ImageSlot::B => self.tex_b.as_ref(),
-            };
-            if let Some(ts) = ts {
-                write_texture(&self.queue, &ts.texture, img);
+        let reused = match (target.as_mut(), &img.data) {
+            (Some(TextureSlot { width, height, textures: SlotTextures::Nv12 { y, uv, color: slot_color } }), PixelData::Nv12(_, color))
+                if *width == w && *height == h =>
+            {
+                *slot_color = *color;
+                write_nv12_planes(&self.queue, y, uv, img);
+                true
             }
-        } else {
-            let texture = make_texture(&self.device, &self.queue, img);
-            let slot = TextureSlot { texture, width: w, height: h };
-            match which {
-                ImageSlot::A => self.tex_a = Some(slot),
-                ImageSlot::B => self.tex_b = Some(slot),
+            (Some(TextureSlot { width, height, textures: SlotTextures::Rgba(rgba) }), PixelData::Rgba(_))
+                if *width == w && *height == h =>
+            {
+                write_rgba_texture(&self.queue, rgba, img);
+                true
             }
-            recreated = true;
-        }
-        if recreated {
+            _ => false,
+        };
+        if !reused {
+            *target = Some(make_slot_texture(&self.device, &self.queue, img));
             for slot in &mut self.slots { slot.bind_group = None; }
         }
     }
@@ -344,8 +417,12 @@ impl Renderer {
         if self.slots[slot_idx].bind_group.is_some() { return; }
         let (Some(a), Some(b)) = (&self.tex_a, &self.tex_b) else { return };
         let uniform_buffer = &self.slots[slot_idx].uniform_buffer;
-        let a_view = a.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let b_view = b.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let (a_primary, a_chroma) = a.bind_textures();
+        let (b_primary, b_chroma) = b.bind_textures();
+        let a_view = a_primary.create_view(&wgpu::TextureViewDescriptor::default());
+        let b_view = b_primary.create_view(&wgpu::TextureViewDescriptor::default());
+        let a_uv = a_chroma.create_view(&wgpu::TextureViewDescriptor::default());
+        let b_uv = b_chroma.create_view(&wgpu::TextureViewDescriptor::default());
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hyperemia-frame"),
             layout: &self.texture_layout,
@@ -354,6 +431,8 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&a_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&b_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&a_uv) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&b_uv) },
             ],
         });
         self.slots[slot_idx].bind_group = Some(bg);
@@ -362,10 +441,19 @@ impl Renderer {
     pub fn render_all(&mut self, params: RenderParams) -> RenderReport {
         let mut report = RenderReport::default();
         if self.tex_a.is_none() || self.tex_b.is_none() || self.pipeline.is_none() { return report; }
-        let (a_size, b_size) = (
-            [self.tex_a.as_ref().unwrap().width as f32, self.tex_a.as_ref().unwrap().height as f32],
-            [self.tex_b.as_ref().unwrap().width as f32, self.tex_b.as_ref().unwrap().height as f32],
-        );
+        let (a_size, b_size, is_nv12) = {
+            let a = self.tex_a.as_ref().unwrap();
+            let b = self.tex_b.as_ref().unwrap();
+            (
+                [a.width as f32, a.height as f32],
+                [b.width as f32, b.height as f32],
+                [a.color_mode(), b.color_mode()],
+            )
+        };
+        // Batch all ready output render passes into one command buffer so
+        // multi-monitor frames pay a single GPU queue submission per tick.
+        let mut encoder: Option<wgpu::CommandEncoder> = None;
+        let mut pending_presents: Vec<wgpu::SurfaceTexture> = Vec::with_capacity(self.slots.len());
         for idx in 0..self.slots.len() {
             self.ensure_bind_group(idx);
             let (w, h) = (self.slots[idx].width, self.slots[idx].height);
@@ -374,6 +462,7 @@ impl Renderer {
             self.queue.write_buffer(&self.slots[idx].uniform_buffer, 0, bytemuck_bytes(&Uniforms {
                 progress: params.progress, effect: params.effect, hex_rings: 6.0, angle_deg: params.angle_deg,
                 out_size: [w as f32, h as f32], a_size, b_size, wave_scale: params.wave_scale, center: params.center,
+                color_mode: is_nv12,
             }));
             let frame = match self.slots[idx].surface.get_current_texture() {
                 Ok(f) => f,
@@ -406,9 +495,11 @@ impl Renderer {
                 }
             };
             let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("hyperemia-frame") });
+            let enc = encoder.get_or_insert_with(|| {
+                self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("hyperemia-frame") })
+            });
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("hyperemia-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
                     depth_stencil_attachment: None,
@@ -419,9 +510,14 @@ impl Renderer {
                 pass.set_bind_group(0, self.slots[idx].bind_group.as_ref().unwrap(), &[]);
                 pass.draw(0..3, 0..1);
             }
-            self.queue.submit(Some(encoder.finish()));
-            frame.present();
-            report.frames += 1;
+            pending_presents.push(frame);
+        }
+        if let Some(enc) = encoder {
+            self.queue.submit(Some(enc.finish()));
+            for frame in pending_presents {
+                frame.present();
+                report.frames += 1;
+            }
         }
         report
     }
@@ -435,8 +531,8 @@ fn bytemuck_bytes(u: &Uniforms) -> &[u8] {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn uniforms_are_56_bytes_no_padding() {
-        assert_eq!(std::mem::size_of::<super::Uniforms>(), 56);
+    fn uniforms_are_64_bytes_no_padding() {
+        assert_eq!(std::mem::size_of::<super::Uniforms>(), 64);
     }
 
     #[test]
