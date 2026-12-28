@@ -3,16 +3,15 @@
 
 use crate::modules::blood_ffi;
 use crate::modules::decode_image::{DecodedImage, LoadedSource};
-use crate::modules::ipc::{effect_names, join_line, parse_command, Command, EFFECT_ALIASES, MAX_FPS, MIN_FPS};
+use crate::modules::ipc::{effect_names, join_line, EFFECT_ALIASES, MAX_FPS, MIN_FPS};
+use crate::modules::ipc_server::{try_claim_for_main, DaemonEvent, IpcServer, MediaReaper, PlaylistStep, SharedControl};
 use crate::modules::playlist::Playlist;
 use crate::modules::renderer::{ImageSlot, RenderParams, RenderReport, Renderer, EFFECT_FADE};
 use crate::modules::wayland_host::WaylandHost;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::net::Shutdown;
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,39 +23,123 @@ const DEFAULT_FPS: u32 = 30;
 
 const EFFECT_NONE: u32 = 7;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollOutcome {
+    Ready,
+    WaylandDisconnected,
+}
+
 struct FrameLog {
     debug: bool,
     last: Instant,
     frames: u64,
+    render_ticks: u64,
+    frame_us_min: u64,
+    frame_us_sum: u64,
+    frame_us_max: u64,
     skipped_timeout: u64,
     skipped_outdated: u64,
     skipped_other: u64,
     reconfigures: u64,
+    last_pipe_bytes: u64,
 }
 
 impl FrameLog {
     fn new(debug: bool) -> Self {
-        FrameLog { debug, last: Instant::now(), frames: 0, skipped_timeout: 0, skipped_outdated: 0, skipped_other: 0, reconfigures: 0 }
+        FrameLog {
+            debug,
+            last: Instant::now(),
+            frames: 0,
+            render_ticks: 0,
+            frame_us_min: u64::MAX,
+            frame_us_sum: 0,
+            frame_us_max: 0,
+            skipped_timeout: 0,
+            skipped_outdated: 0,
+            skipped_other: 0,
+            reconfigures: 0,
+            last_pipe_bytes: 0,
+        }
     }
-    fn add(&mut self, report: RenderReport) {
-        if !self.debug { return; }
+
+    fn record_sample(&mut self, report: RenderReport) {
         self.frames += report.frames as u64;
+        self.render_ticks += 1;
+        self.frame_us_min = self.frame_us_min.min(report.elapsed_us);
+        self.frame_us_sum = self.frame_us_sum.saturating_add(report.elapsed_us);
+        self.frame_us_max = self.frame_us_max.max(report.elapsed_us);
         self.skipped_timeout += report.skipped_timeout as u64;
         self.skipped_outdated += report.skipped_outdated as u64;
         self.skipped_other += report.skipped_other as u64;
         self.reconfigures += report.reconfigures as u64;
-        if self.last.elapsed() >= Duration::from_millis(1000) {
-            let secs = self.last.elapsed().as_secs_f64();
-            eprintln!(
-                "hyperemia[debug] fps={:.1} frames={} skipped_timeout={} skipped_outdated={} skipped_other={} reconfigures={}",
-                self.frames as f64 / secs, self.frames, self.skipped_timeout, self.skipped_outdated, self.skipped_other, self.reconfigures
+    }
+
+    fn format_window(
+        &mut self,
+        secs: f64,
+        total_reconfigures: u64,
+        pipe_bytes_total: u64,
+        pipe_frames_total: u64,
+    ) -> String {
+        let safe_secs = secs.max(1e-6);
+        let (min_ms, avg_ms, max_ms) = if self.render_ticks > 0 {
+            (
+                self.frame_us_min as f64 / 1000.0,
+                (self.frame_us_sum as f64 / self.render_ticks as f64) / 1000.0,
+                self.frame_us_max as f64 / 1000.0,
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let pipe_bytes_delta = pipe_bytes_total.saturating_sub(self.last_pipe_bytes);
+        let line = format!(
+            "hyperemia[debug] fps={:.1} frames={} frame_ms=min:{:.2}/avg:{:.2}/max:{:.2} skipped_timeout={} skipped_outdated={} skipped_other={} reconfigures={} total_reconfigures={} pipe_bytes={} pipe_bytes_total={} pipe_frames_total={}",
+            self.frames as f64 / safe_secs,
+            self.frames,
+            min_ms,
+            avg_ms,
+            max_ms,
+            self.skipped_timeout,
+            self.skipped_outdated,
+            self.skipped_other,
+            self.reconfigures,
+            total_reconfigures,
+            pipe_bytes_delta,
+            pipe_bytes_total,
+            pipe_frames_total,
+        );
+        self.last = Instant::now();
+        self.frames = 0;
+        self.render_ticks = 0;
+        self.frame_us_min = u64::MAX;
+        self.frame_us_sum = 0;
+        self.frame_us_max = 0;
+        self.skipped_timeout = 0;
+        self.skipped_outdated = 0;
+        self.skipped_other = 0;
+        self.reconfigures = 0;
+        self.last_pipe_bytes = pipe_bytes_total;
+        line
+    }
+
+    fn add(
+        &mut self,
+        report: RenderReport,
+        total_reconfigures: u64,
+        pipe_bytes_total: u64,
+        pipe_frames_total: u64,
+    ) {
+        if !self.debug { return; }
+        self.record_sample(report);
+        let elapsed = self.last.elapsed();
+        if elapsed >= Duration::from_millis(1000) {
+            let line = self.format_window(
+                elapsed.as_secs_f64(),
+                total_reconfigures,
+                pipe_bytes_total,
+                pipe_frames_total,
             );
-            self.last = Instant::now();
-            self.frames = 0;
-            self.skipped_timeout = 0;
-            self.skipped_outdated = 0;
-            self.skipped_other = 0;
-            self.reconfigures = 0;
+            eprintln!("{line}");
         }
     }
 }
@@ -123,6 +206,8 @@ struct Daemon {
     playlist: Playlist,
     started: Option<Instant>,
     frozen_elapsed_ms: u64,
+    retired_pipe_bytes: u64,
+    retired_pipe_frames: u64,
 }
 
 impl Daemon {
@@ -214,10 +299,39 @@ impl Daemon {
         }
     }
 
-    fn set_image(&mut self, path: &Path, effect: &Option<String>) -> Result<String, String> {
-        // Open/decode (or spawn video and wait for its first frame) BEFORE
-        // mutating any daemon state, so errors leave the wallpaper untouched.
-        let (loaded, first_frame) = LoadedSource::open_with_frame(path)?;
+    fn retire_video(&mut self, old: Option<ActiveVideo>, reaper: &MediaReaper) {
+        if let Some(v) = old {
+            let (b, f) = v.source.pipe_stats();
+            self.retired_pipe_bytes = self.retired_pipe_bytes.saturating_add(b);
+            self.retired_pipe_frames = self.retired_pipe_frames.saturating_add(f);
+            reaper.reap(v.source);
+        }
+    }
+
+    fn pipe_stats(&self) -> (u64, u64) {
+        let mut bytes = self.retired_pipe_bytes;
+        let mut frames = self.retired_pipe_frames;
+        if let Some(v) = &self.current_video {
+            let (b, f) = v.source.pipe_stats();
+            bytes = bytes.saturating_add(b);
+            frames = frames.saturating_add(f);
+        }
+        if let Some(v) = &self.incoming_video {
+            let (b, f) = v.source.pipe_stats();
+            bytes = bytes.saturating_add(b);
+            frames = frames.saturating_add(f);
+        }
+        (bytes, frames)
+    }
+
+    fn apply_loaded_media(
+        &mut self,
+        path: &Path,
+        effect: &Option<String>,
+        loaded: LoadedSource,
+        first_frame: DecodedImage,
+        reaper: &MediaReaper,
+    ) -> String {
         let now = Instant::now();
         let video = match loaded {
             LoadedSource::Video(v) => Some(ActiveVideo::new(v, now)),
@@ -230,20 +344,23 @@ impl Daemon {
         if id == EFFECT_NONE {
             // awww None: instant copy, done immediately, no transition frames.
             self.current = first_frame;
-            self.current_video = video;
+            let prev_cur = std::mem::replace(&mut self.current_video, video);
+            self.retire_video(prev_cur, reaper);
             self.incoming = None;
-            self.incoming_video = None;
+            let prev_inc = self.incoming_video.take();
+            self.retire_video(prev_inc, reaper);
             self.mode = blood_ffi::MODE_IDLE;
             self.frozen_elapsed_ms = 0;
             self.started = None;
-            return Ok(format!("ok set {} effect=none", path.display()));
+            return format!("ok set {} effect=none", path.display());
         }
         self.incoming = Some(first_frame);
-        self.incoming_video = video;
+        let prev_inc = std::mem::replace(&mut self.incoming_video, video);
+        self.retire_video(prev_inc, reaper);
         self.mode = blood_ffi::next_mode(self.mode, blood_ffi::EVENT_SET_IMAGE);
         self.frozen_elapsed_ms = 0;
         self.started = if self.pause_reasons.is_empty() { Some(Instant::now()) } else { None };
-        Ok(format!("ok set {} effect={}", path.display(), self.effect_name))
+        format!("ok set {} effect={}", path.display(), self.effect_name)
     }
 
     /// Non-blocking poll of active video players: each player pops at most one
@@ -251,7 +368,7 @@ impl Daemon {
     /// transitions never accelerate the slower stream. Recycles replaced NV12
     /// buffers and preserves the previous frame if GPU upload rejects malformed
     /// plane data.
-    fn poll_video_frames(&mut self, renderer: &mut Renderer, now: Instant) -> bool {
+    fn poll_video_frames(&mut self, renderer: &mut Renderer, reaper: &MediaReaper, now: Instant) -> bool {
         if !self.pause_reasons.is_empty() {
             return false;
         }
@@ -277,7 +394,8 @@ impl Daemon {
             if debug {
                 eprintln!("hyperemia[debug] current video ended; keeping last frame frozen: {}", self.current.path);
             }
-            self.current_video = None;
+            let old = self.current_video.take();
+            self.retire_video(old, reaper);
         }
         let mut drop_incoming = false;
         if let Some(active) = self.incoming_video.as_mut() {
@@ -300,7 +418,8 @@ impl Daemon {
             if debug {
                 eprintln!("hyperemia[debug] incoming video ended; keeping last frame frozen: {}", self.incoming.as_ref().map(|i| i.path.clone()).unwrap_or_default());
             }
-            self.incoming_video = None;
+            let old = self.incoming_video.take();
+            self.retire_video(old, reaper);
         }
         changed
     }
@@ -344,71 +463,71 @@ fn run_client(socket: &Path, line: &str) -> i32 {
     if reply.starts_with("error") { 1 } else { 0 }
 }
 
-fn handle_command(daemon: &mut Daemon, cmd: Command) -> String {
-    match cmd {
-        Command::Set { path, effect } => match daemon.set_image(Path::new(&path), &effect) {
-            Ok(m) => m,
-            Err(e) => format!("error: {e}"),
-        },
-        Command::Next | Command::Prev => {
-            let next = if matches!(cmd, Command::Next) { daemon.playlist.next_path() } else { daemon.playlist.prev_path() };
-            match next {
-                Some(p) => match daemon.set_image(&p, &None) {
-                    Ok(m) => m,
-                    Err(e) => format!("error: {e}"),
-                },
-                None => "error: empty playlist".to_string(),
+/// Canonical multi-threaded libwayland poll step (`dispatch_pending` ->
+/// `prepare_read` -> `flush` -> `poll` -> `read`/`cancel_read` ->
+/// `dispatch_pending` -> `flush`).
+///
+/// Keeping `ReadEventsGuard` strictly scoped inside this function makes it
+/// impossible for `wl_display_prepare_read_queue` (`display->reader_count`)
+/// to remain held during `render_all()` or `attach_surface()`, which would
+/// otherwise deadlock `wl_display_read_events()` with Vulkan WSI's Wayland
+/// thread in `futex_wait`.
+fn poll_wayland_and_wake(
+    host: &mut WaylandHost,
+    wake_fd: RawFd,
+    timeout_ms: i32,
+) -> Result<PollOutcome, String> {
+    host.queue.dispatch_pending(&mut host.state).map_err(|e| e.to_string())?;
+    let guard = loop {
+        match host.queue.prepare_read() {
+            Some(g) => break g,
+            None => {
+                host.queue.dispatch_pending(&mut host.state).map_err(|e| e.to_string())?;
             }
         }
-        Command::ListEffects => {
-            let mut names = effect_names();
-            names.push("random");
-            format!("ok {}", names.join(" "))
-        }
-        Command::Status => {
-            let paused = if daemon.pause_reasons.is_empty() { "none".to_string() } else { daemon.pause_reasons.iter().cloned().collect::<Vec<_>>().join(",") };
-            format!(
-                "ok mode={} effect={} image={} duration_ms={} paused={} fps={} outputs_playlist={}",
-                if daemon.mode == blood_ffi::MODE_TRANSITIONING { "transitioning" } else { "idle" },
-                daemon.effect_name,
-                daemon.current.path,
-                daemon.duration_ms,
-                paused,
-                daemon.fps,
-                daemon.playlist.files.len(),
-            )
-        }
-        Command::Pause { reason } => {
-            if daemon.pause_reasons.insert(reason.clone()) {
-                daemon.frozen_elapsed_ms = daemon.elapsed_ms();
-                daemon.started = None;
-                daemon.pause_count = blood_ffi::next_pause_count(daemon.pause_count, blood_ffi::EVENT_PAUSE);
+    };
+    if let Err(e) = host.connection.flush() {
+        match e {
+            wayland_client::backend::WaylandError::Io(ref io)
+                if io.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => {
+                drop(guard);
+                return Err(format!("wayland flush: {other}"));
             }
-            format!("ok paused ({})", daemon.pause_reasons.len())
-        }
-        Command::Resume { reason } => {
-            if daemon.pause_reasons.remove(&reason) {
-                daemon.pause_count = blood_ffi::next_pause_count(daemon.pause_count, blood_ffi::EVENT_RESUME);
-                if daemon.pause_reasons.is_empty() {
-                    let now = Instant::now();
-                    if daemon.mode == blood_ffi::MODE_TRANSITIONING {
-                        daemon.started = Some(now);
-                    }
-                    if let Some(v) = daemon.current_video.as_mut() { v.next_due = now; }
-                    if let Some(v) = daemon.incoming_video.as_mut() { v.next_due = now; }
-                }
-            }
-            format!("ok resumed ({})", daemon.pause_reasons.len())
-        }
-        Command::Duration { ms } => {
-            daemon.duration_ms = ms;
-            format!("ok duration_ms={ms}")
-        }
-        Command::Fps { fps } => {
-            daemon.fps = fps;
-            format!("ok fps={fps}")
         }
     }
+
+    let wayland_fd = host.connection.backend().poll_fd().as_raw_fd();
+    let mut fds = [
+        libc::pollfd { fd: wayland_fd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+    ];
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    if rc > 0 && (fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+        drop(guard);
+        return Ok(PollOutcome::WaylandDisconnected);
+    }
+    if rc > 0 && (fds[0].revents & libc::POLLIN) != 0 {
+        let _ = guard.read();
+    } else {
+        drop(guard);
+    }
+
+    host.queue.dispatch_pending(&mut host.state).map_err(|e| e.to_string())?;
+    if let Err(wayland_client::backend::WaylandError::Io(ref io)) = host.connection.flush() {
+        if io.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(format!("wayland flush: {io}"));
+        }
+    }
+    Ok(PollOutcome::Ready)
+}
+
+fn known_blood_effects() -> Vec<String> {
+    effect_names()
+        .into_iter()
+        .filter(|name| blood_ffi::effect_id_from_name(name).is_some())
+        .map(String::from)
+        .collect()
 }
 
 pub fn main() -> i32 {
@@ -460,15 +579,6 @@ pub fn main() -> i32 {
 }
 
 fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<String>, duration_ms: u64, fps: u32) -> Result<(), String> {
-    if socket.exists() {
-        let _ = std::fs::remove_file(&socket);
-    }
-    if let Some(parent) = socket.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let listener = UnixListener::bind(&socket).map_err(|e| format!("bind {}: {e}", socket.display()))?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-
     let mut host = WaylandHost::connect()?;
     host.create_layer_surfaces()?;
     // Wait for every layer surface to get its initial configure (and ack) by
@@ -476,7 +586,6 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
     let configure_deadline = Instant::now() + Duration::from_secs(2);
     loop {
         host.queue.dispatch_pending(&mut host.state).map_err(|e| e.to_string())?;
-        host.connection.flush().map_err(|e| e.to_string())?;
         if host.all_outputs_configured() { break; }
         let now = Instant::now();
         if now >= configure_deadline { break; }
@@ -484,6 +593,7 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         let wayland_fd = host.connection.backend().poll_fd().as_raw_fd();
         match host.queue.prepare_read() {
             Some(guard) => {
+                let _ = host.connection.flush();
                 let mut pfd = libc::pollfd { fd: wayland_fd, events: libc::POLLIN, revents: 0 };
                 let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
                 if rc > 0 && pfd.revents & libc::POLLIN != 0 {
@@ -495,6 +605,7 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
             None => std::thread::sleep(Duration::from_millis(wait_ms.max(1) as u64)),
         }
     }
+    let _ = host.connection.flush();
 
     let mut renderer = Renderer::new()?;
     let display_ptr = host.display_ptr();
@@ -543,6 +654,8 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         playlist,
         started: None,
         frozen_elapsed_ms: 0,
+        retired_pipe_bytes: 0,
+        retired_pipe_frames: 0,
     };
     if let Some(name) = &effect_arg {
         if name == "random" || EFFECT_ALIASES.contains(&name.as_str()) {
@@ -568,10 +681,24 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         }
     }
 
-    let listener_fd = listener.as_raw_fd();
+    let reaper = MediaReaper::start()?;
+    let ipc_server = IpcServer::start(
+        &socket,
+        SharedControl {
+            mode: daemon.mode,
+            effect_name: daemon.effect_name.clone(),
+            image_path: daemon.current.path.clone(),
+            duration_ms: daemon.duration_ms,
+            fps: daemon.fps,
+            pause_reasons: daemon.pause_reasons.clone(),
+            outputs_playlist: daemon.playlist.files.len(),
+            load_generation: 0,
+        },
+        known_blood_effects(),
+    )?;
+
     let debug = std::env::var("HYPEREMIA_DEBUG").ok().as_deref() == Some("1");
     let mut frame_log = FrameLog::new(debug);
-    let mut clients: Vec<(UnixStream, String)> = Vec::new();
     let mut next_frame_due = Instant::now();
     // Final landing: once a transition completes, keep re-rendering the
     // final frame until the renderer reports at least one presented frame.
@@ -582,7 +709,6 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         let render_active = blood_ffi::should_render(daemon.mode, daemon.pause_count);
         let paused = !daemon.pause_reasons.is_empty();
         let video_playing = !paused && (daemon.current_video.is_some() || daemon.incoming_video.is_some());
-        let frame_interval = daemon.frame_interval();
         let timeout_ms: i32 = if pending_final {
             0
         } else {
@@ -604,30 +730,15 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
             }
         };
 
-        // Build poll set: wayland fd + listener + clients.
-        let wayland_fd = host.connection.backend().poll_fd().as_raw_fd();
-        let mut fds: Vec<libc::pollfd> = Vec::new();
-        fds.push(libc::pollfd { fd: wayland_fd, events: libc::POLLIN, revents: 0 });
-        fds.push(libc::pollfd { fd: listener_fd, events: libc::POLLIN, revents: 0 });
-        for (stream, _) in &clients {
-            fds.push(libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-        }
-
-        let guard = match host.queue.prepare_read() {
-            Some(g) => Some(g),
-            None => {
-                host.queue.dispatch_pending(&mut host.state).map_err(|e| e.to_string())?;
-                None
+        // Poll Wayland + IPC wake pipe with ReadEventsGuard strictly scoped
+        // inside `poll_wayland_and_wake` so it can NEVER overlap Vulkan WSI.
+        if poll_wayland_and_wake(&mut host, ipc_server.wake_fd(), timeout_ms)? == PollOutcome::WaylandDisconnected {
+            if debug {
+                eprintln!("hyperemia[debug] wayland display disconnected; exiting cleanly");
             }
-        };
-        if guard.is_some() {
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
-            if rc > 0 && fds[0].revents & libc::POLLIN != 0 {
-                if let Some(g) = guard { let _ = g.read(); }
-            }
+            return Ok(());
         }
-        host.queue.dispatch_pending(&mut host.state).map_err(|e| e.to_string())?;
-        host.connection.flush().map_err(|e| e.to_string())?;
+        ipc_server.drain_wake();
 
         // New layer surfaces (hotplug) + resizes.
         host.create_layer_surfaces()?;
@@ -645,75 +756,95 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
             }
         }
 
-        // IPC accept: always drain the non-blocking listener so a busy render
-        // loop never starves clients.
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(true);
-                    clients.push((stream, String::new()));
+        // Drain non-blocking events queued by the dedicated IPC/loader threads.
+        while let Some(event) = ipc_server.try_recv() {
+            match event {
+                DaemonEvent::SetDuration { ms } => {
+                    daemon.duration_ms = ms;
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
-        }
-        // IPC read clients: always try a non-blocking read on every client so
-        // newly accepted connections are processed before rendering.
-        let mut replies: Vec<(usize, String)> = Vec::new();
-        let mut done_clients: BTreeSet<usize> = BTreeSet::new();
-        for (idx, (stream, buf)) in clients.iter_mut().enumerate() {
-            let mut chunk = [0u8; 4096];
-            match stream.read(&mut chunk) {
-                Ok(0) => { done_clients.insert(idx); }
-                Ok(n) => {
-                    buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                    if let Some(pos) = buf.find('\n') {
-                        let line = buf[..pos].trim().to_string();
-                        replies.push((idx, line));
+                DaemonEvent::SetFps { fps } => {
+                    daemon.fps = fps;
+                }
+                DaemonEvent::Pause { reason } => {
+                    if daemon.pause_reasons.insert(reason) {
+                        daemon.frozen_elapsed_ms = daemon.elapsed_ms();
+                        daemon.started = None;
+                        daemon.pause_count = blood_ffi::next_pause_count(daemon.pause_count, blood_ffi::EVENT_PAUSE);
                     }
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => { done_clients.insert(idx); }
-            }
-        }
-        for (idx, line) in &replies {
-            let reply = match parse_command(line) {
-                Ok(cmd) => {
-                    let needs_render = matches!(cmd, Command::Set { .. } | Command::Next | Command::Prev);
-                    let r = handle_command(&mut daemon, cmd);
-                    if needs_render {
-                        if daemon.effect_id == EFFECT_NONE && daemon.incoming.is_none() {
-                            // Instant swap: current already is the new image.
-                            renderer.set_images(Some(&daemon.current), Some(&daemon.current));
-                            pending_final = true;
-                        } else if let Some(incoming) = &daemon.incoming {
-                            renderer.set_images(Some(&daemon.current), Some(incoming));
+                DaemonEvent::Resume { reason } => {
+                    if daemon.pause_reasons.remove(&reason) {
+                        daemon.pause_count = blood_ffi::next_pause_count(daemon.pause_count, blood_ffi::EVENT_RESUME);
+                        if daemon.pause_reasons.is_empty() {
+                            let now = Instant::now();
+                            if daemon.mode == blood_ffi::MODE_TRANSITIONING {
+                                daemon.started = Some(now);
+                            }
+                            if let Some(v) = daemon.current_video.as_mut() { v.next_due = now; }
+                            if let Some(v) = daemon.incoming_video.as_mut() { v.next_due = now; }
                         }
-                        next_frame_due = Instant::now();
                     }
-                    r
                 }
-                Err(e) => format!("error: {e}"),
-            };
-            let _ = clients[*idx].0.write_all(format!("{reply}\n").as_bytes());
-            let _ = clients[*idx].0.shutdown(Shutdown::Both);
-            done_clients.insert(*idx);
+                DaemonEvent::ResolvePlaylist { direction, claim, reply } => {
+                    if !try_claim_for_main(&claim) {
+                        continue;
+                    }
+                    let picked = match direction {
+                        PlaylistStep::Next => daemon.playlist.next_path(),
+                        PlaylistStep::Prev => daemon.playlist.prev_path(),
+                    };
+                    let _ = reply.send(picked);
+                }
+                DaemonEvent::ApplyMedia { generation, path, effect, loaded, first_frame, claim, reply } => {
+                    let loaded = *loaded;
+                    let first_frame = *first_frame;
+                    if !try_claim_for_main(&claim) {
+                        if let LoadedSource::Video(v) = loaded {
+                            reaper.reap(v);
+                        }
+                        continue;
+                    }
+                    if generation < ipc_server.latest_generation() {
+                        if let LoadedSource::Video(v) = loaded {
+                            reaper.reap(v);
+                        }
+                        let _ = reply.send("error: superseded by newer command".into());
+                        continue;
+                    }
+                    let msg = daemon.apply_loaded_media(&path, &effect, loaded, first_frame, &reaper);
+                    if daemon.effect_id == EFFECT_NONE && daemon.incoming.is_none() {
+                        renderer.set_images(Some(&daemon.current), Some(&daemon.current));
+                        pending_final = true;
+                    } else if let Some(incoming) = &daemon.incoming {
+                        renderer.set_images(Some(&daemon.current), Some(incoming));
+                    }
+                    next_frame_due = Instant::now();
+                    ipc_server.sync_render_state(
+                        daemon.mode,
+                        &daemon.effect_name,
+                        &daemon.current.path,
+                        daemon.playlist.files.len(),
+                    );
+                    let _ = reply.send(msg);
+                }
+            }
         }
-        let mut kept = Vec::new();
-        for (idx, c) in clients.into_iter().enumerate() {
-            if !done_clients.contains(&idx) { kept.push(c); }
-        }
-        clients = kept;
+
+        // Recompute playback flags after processing IPC events so pause/resume
+        // or media switches take effect on this exact iteration.
+        let paused = !daemon.pause_reasons.is_empty();
+        let video_playing = !paused && (daemon.current_video.is_some() || daemon.incoming_video.is_some());
+        let frame_interval = daemon.frame_interval();
 
         if pending_final {
             let report = renderer.render_all(daemon.idle_render_params());
-            frame_log.add(report);
+            let (pipe_bytes, pipe_frames) = daemon.pipe_stats();
+            frame_log.add(report, renderer.reconfigure_count, pipe_bytes, pipe_frames);
             if report.frames > 0 {
                 pending_final = false;
             } else {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            // Keep polling IPC responsive even while the final frame waits.
             continue;
         }
 
@@ -724,7 +855,7 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
         if video_playing {
             let now = Instant::now();
             let uploaded = if daemon.next_video_due().is_some_and(|due| now >= due) {
-                daemon.poll_video_frames(&mut renderer, now)
+                daemon.poll_video_frames(&mut renderer, &reaper, now)
             } else {
                 false
             };
@@ -737,12 +868,18 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
                         if let Some(incoming) = daemon.incoming.take() {
                             daemon.current = incoming;
                         }
-                        // Landed slot is A: promote the incoming player so its
-                        // next frames update slot A (old player drops here).
-                        daemon.current_video = daemon.incoming_video.take();
+                        // Landed slot is A: promote the incoming player and reap the old one off-thread.
+                        let old_cur = std::mem::replace(&mut daemon.current_video, daemon.incoming_video.take());
+                        daemon.retire_video(old_cur, &reaper);
                         daemon.frozen_elapsed_ms = 0;
                         daemon.started = None;
                         renderer.set_images(Some(&daemon.current), Some(&daemon.current));
+                        ipc_server.sync_render_state(
+                            daemon.mode,
+                            &daemon.effect_name,
+                            &daemon.current.path,
+                            daemon.playlist.files.len(),
+                        );
                         (daemon.idle_render_params(), false, true)
                     } else {
                         let progress = blood_ffi::eased_progress(elapsed, daemon.duration_ms);
@@ -753,7 +890,8 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
                 };
             if should_render_video_tick(uploaded, transition_stepped, transition_finished, resized) {
                 let report = renderer.render_all(params);
-                frame_log.add(report);
+                let (pipe_bytes, pipe_frames) = daemon.pipe_stats();
+                frame_log.add(report, renderer.reconfigure_count, pipe_bytes, pipe_frames);
                 if transition_finished || resized {
                     pending_final = report.frames == 0;
                 }
@@ -769,26 +907,35 @@ fn run_daemon(socket: PathBuf, image_arg: Option<PathBuf>, effect_arg: Option<St
                         if let Some(incoming) = daemon.incoming.take() {
                             daemon.current = incoming;
                         }
-                        // Landed slot is A: promote the incoming player if any.
-                        daemon.current_video = daemon.incoming_video.take();
+                        let old_cur = std::mem::replace(&mut daemon.current_video, daemon.incoming_video.take());
+                        daemon.retire_video(old_cur, &reaper);
                         daemon.frozen_elapsed_ms = 0;
                         daemon.started = None;
                         renderer.set_images(Some(&daemon.current), Some(&daemon.current));
+                        ipc_server.sync_render_state(
+                            daemon.mode,
+                            &daemon.effect_name,
+                            &daemon.current.path,
+                            daemon.playlist.files.len(),
+                        );
                         // Final landing: keep pending until a frame is presented.
                         let report = renderer.render_all(daemon.idle_render_params());
-                        frame_log.add(report);
+                        let (pipe_bytes, pipe_frames) = daemon.pipe_stats();
+                        frame_log.add(report, renderer.reconfigure_count, pipe_bytes, pipe_frames);
                         pending_final = report.frames == 0;
                     } else {
                         let progress = blood_ffi::eased_progress(elapsed, daemon.duration_ms);
                         let params = daemon.render_params(progress, daemon.effect_id);
                         let report = renderer.render_all(params);
-                        frame_log.add(report);
+                        let (pipe_bytes, pipe_frames) = daemon.pipe_stats();
+                        frame_log.add(report, renderer.reconfigure_count, pipe_bytes, pipe_frames);
                     }
                 }
             }
         } else if resized {
             let report = renderer.render_all(daemon.idle_render_params());
-            frame_log.add(report);
+            let (pipe_bytes, pipe_frames) = daemon.pipe_stats();
+            frame_log.add(report, renderer.reconfigure_count, pipe_bytes, pipe_frames);
             pending_final = report.frames == 0;
         }
     }
@@ -839,9 +986,6 @@ fn video_tick_between_params(daemon: &Daemon) -> RenderParams {
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: &dyn FileTypeExt) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -853,12 +997,26 @@ mod tests {
         assert!(should_render_video_tick(false, true, false, false));
         assert!(should_render_video_tick(false, false, false, true));
         assert!(!should_render_video_tick(false, false, false, false));
-        let mut d = Daemon { mode: blood_ffi::MODE_TRANSITIONING, pause_count: 0, pause_reasons: BTreeSet::new(), effect_id: 6, effect_name: "honeycomb".into(), effect_angle_deg: 45.0, wave_scale: [20.0, 20.0], center: [0.5, 0.5], duration_ms: 1000, fps: 30, current: black_image(), current_video: None, incoming: Some(black_image()), incoming_video: None, playlist: Playlist { dir: PathBuf::new(), files: Vec::new(), current: None }, started: None, frozen_elapsed_ms: 500 };
+        let mut d = Daemon { mode: blood_ffi::MODE_TRANSITIONING, pause_count: 0, pause_reasons: BTreeSet::new(), effect_id: 6, effect_name: "honeycomb".into(), effect_angle_deg: 45.0, wave_scale: [20.0, 20.0], center: [0.5, 0.5], duration_ms: 1000, fps: 30, current: black_image(), current_video: None, incoming: Some(black_image()), incoming_video: None, playlist: Playlist { dir: PathBuf::new(), files: Vec::new(), current: None }, started: None, frozen_elapsed_ms: 500, retired_pipe_bytes: 0, retired_pipe_frames: 0 };
         let p = video_tick_between_params(&d);
         assert_eq!(p.effect, 6);
         assert!(p.progress > 0.0 && p.progress < 1.0);
         d.mode = blood_ffi::MODE_IDLE;
         assert_eq!(video_tick_between_params(&d).progress, 1.0);
+    }
+
+    #[test]
+    fn frame_log_formats_frame_times_reconfigures_and_pipe_bytes() {
+        let mut log = FrameLog::new(true);
+        log.record_sample(RenderReport { frames: 2, skipped_timeout: 0, skipped_outdated: 0, skipped_other: 0, reconfigures: 0, elapsed_us: 1_500 });
+        log.record_sample(RenderReport { frames: 2, skipped_timeout: 0, skipped_outdated: 1, skipped_other: 0, reconfigures: 1, elapsed_us: 4_500 });
+        let line1 = log.format_window(1.0, 3, 6_220_800, 2);
+        assert!(line1.contains("frame_ms=min:1.50/avg:3.00/max:4.50"), "got: {line1}");
+        assert!(line1.contains("reconfigures=1 total_reconfigures=3"), "got: {line1}");
+        assert!(line1.contains("pipe_bytes=6220800 pipe_bytes_total=6220800 pipe_frames_total=2"), "got: {line1}");
+        log.record_sample(RenderReport { frames: 2, skipped_timeout: 0, skipped_outdated: 0, skipped_other: 0, reconfigures: 0, elapsed_us: 2_000 });
+        let line2 = log.format_window(1.0, 3, 9_331_200, 3);
+        assert!(line2.contains("pipe_bytes=3110400 pipe_bytes_total=9331200 pipe_frames_total=3"), "got: {line2}");
     }
 
     #[test]

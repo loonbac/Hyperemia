@@ -7,6 +7,43 @@
 
 use crate::modules::decode_image::{DecodedImage, Nv12Color, PixelData};
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+const SLOW_RENDER_WARN_US: u64 = 100_000;
+const RECONFIGURE_BASE_BACKOFF_MS: u64 = 250;
+
+/// Explicit swapchain recovery state per output surface: avoids both retry
+/// storms on consecutive `Outdated`/`Lost` errors and the permanent-freeze bug
+/// of a one-shot boolean latch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwapchainState {
+    Ready,
+    Cooldown { next_allowed: Instant, streak: u32 },
+}
+
+fn decide_outdated_reconfigure(state: SwapchainState, now: Instant) -> (bool, SwapchainState) {
+    match state {
+        SwapchainState::Ready => (
+            true,
+            SwapchainState::Cooldown {
+                next_allowed: now + Duration::from_millis(RECONFIGURE_BASE_BACKOFF_MS),
+                streak: 1,
+            },
+        ),
+        SwapchainState::Cooldown { next_allowed, streak } if now >= next_allowed => {
+            let shift = streak.min(3);
+            let backoff_ms = RECONFIGURE_BASE_BACKOFF_MS << shift;
+            (
+                true,
+                SwapchainState::Cooldown {
+                    next_allowed: now + Duration::from_millis(backoff_ms),
+                    streak: streak.saturating_add(1),
+                },
+            )
+        }
+        SwapchainState::Cooldown { .. } => (false, state),
+    }
+}
 
 pub const EFFECT_FADE: u32 = 0;
 
@@ -50,7 +87,7 @@ struct Slot {
     format: Option<wgpu::TextureFormat>,
     alpha_mode: wgpu::CompositeAlphaMode,
     present_mode: wgpu::PresentMode,
-    outdated_reconfigured: bool,
+    swapchain_state: SwapchainState,
     uniform_buffer: wgpu::Buffer,
     bind_group: Option<wgpu::BindGroup>,
 }
@@ -70,6 +107,8 @@ pub struct RenderReport {
     pub skipped_other: u32,
     /// Surfaces reconfigured during this call.
     pub reconfigures: u32,
+    /// Wall-clock duration of `render_all` in microseconds.
+    pub elapsed_us: u64,
 }
 
 fn debug_enabled() -> bool {
@@ -315,7 +354,7 @@ impl Renderer {
                 format: None,
                 alpha_mode: wgpu::CompositeAlphaMode::Opaque,
                 present_mode: wgpu::PresentMode::Fifo,
-                outdated_reconfigured: false,
+                swapchain_state: SwapchainState::Ready,
                 uniform_buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("hyperemia-uniform"), size: std::mem::size_of::<Uniforms>() as u64,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
@@ -365,7 +404,7 @@ impl Renderer {
             });
             s.width = w;
             s.height = h;
-            s.outdated_reconfigured = false;
+            s.swapchain_state = SwapchainState::Ready;
             s.bind_group = None;
             self.reconfigure_count += 1;
             if self.debug {
@@ -481,6 +520,7 @@ impl Renderer {
     }
 
     pub fn render_all(&mut self, params: RenderParams) -> RenderReport {
+        let start = Instant::now();
         let mut report = RenderReport::default();
         if self.tex_a.is_none() || self.tex_b.is_none() || self.pipeline.is_none() { return report; }
         let (a_size, b_size, is_nv12) = {
@@ -496,6 +536,7 @@ impl Renderer {
         // multi-monitor frames pay a single GPU queue submission per tick.
         let mut encoder: Option<wgpu::CommandEncoder> = None;
         let mut pending_presents: Vec<wgpu::SurfaceTexture> = Vec::with_capacity(self.slots.len());
+        let mut outdated_slots: Vec<usize> = Vec::new();
         for idx in 0..self.slots.len() {
             self.ensure_bind_group(idx);
             let (w, h) = (self.slots[idx].width, self.slots[idx].height);
@@ -507,7 +548,10 @@ impl Renderer {
                 color_mode: is_nv12,
             }));
             let frame = match self.slots[idx].surface.get_current_texture() {
-                Ok(f) => f,
+                Ok(f) => {
+                    self.slots[idx].swapchain_state = SwapchainState::Ready;
+                    f
+                }
                 Err(wgpu::SurfaceError::Timeout) => {
                     // Not ready: skip this frame, never block or spin.
                     report.skipped_timeout += 1;
@@ -515,19 +559,10 @@ impl Renderer {
                     continue;
                 }
                 Err(wgpu::SurfaceError::Outdated) | Err(wgpu::SurfaceError::Lost) => {
-                    // The compositor asked for a new swapchain. Reconfigure at
-                    // most once per actual size/format change and skip this
-                    // frame; never retry in a loop (avoids retry storms).
+                    // Defer swapchain reconfigure until after all acquired
+                    // SurfaceTextures on other slots are submitted and dropped.
                     report.skipped_outdated += 1;
-                    if !self.slots[idx].outdated_reconfigured {
-                        self.slots[idx].outdated_reconfigured = true;
-                        if self.debug { eprintln!("hyperemia[debug] get_current_texture slot={idx} err=Outdated/Lost -> reconfigure+skip"); }
-                        if self.reconfigure_surface(idx) {
-                            report.reconfigures += 1;
-                        }
-                    } else if self.debug {
-                        eprintln!("hyperemia[debug] get_current_texture slot={idx} err=Outdated/Lost -> skip (already reconfigured)");
-                    }
+                    outdated_slots.push(idx);
                     continue;
                 }
                 Err(e) => {
@@ -560,6 +595,36 @@ impl Renderer {
                 frame.present();
                 report.frames += 1;
             }
+            // Non-blocking poll lets wgpu reap completed GPU submissions and
+            // staging buffers steadily over multi-hour video playback.
+            self.device.poll(wgpu::Maintain::Poll);
+        }
+        let now = Instant::now();
+        for idx in outdated_slots {
+            let (should_reconfigure, next_state) =
+                decide_outdated_reconfigure(self.slots[idx].swapchain_state, now);
+            self.slots[idx].swapchain_state = next_state;
+            if should_reconfigure {
+                if self.debug {
+                    eprintln!("hyperemia[debug] get_current_texture slot={idx} err=Outdated/Lost -> reconfigure+skip");
+                }
+                if self.reconfigure_surface(idx) {
+                    report.reconfigures += 1;
+                }
+            } else if self.debug {
+                eprintln!("hyperemia[debug] get_current_texture slot={idx} err=Outdated/Lost -> skip (cooldown)");
+            }
+        }
+        report.elapsed_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        if self.debug && report.elapsed_us >= SLOW_RENDER_WARN_US {
+            eprintln!(
+                "hyperemia[debug] slow_render ms={:.1} frames={} skipped_timeout={} skipped_outdated={} reconfigures={}",
+                report.elapsed_us as f64 / 1000.0,
+                report.frames,
+                report.skipped_timeout,
+                report.skipped_outdated,
+                report.reconfigures,
+            );
         }
         report
     }
@@ -606,5 +671,30 @@ mod tests {
         let short_uv = DecodedImage { width: 4, height: 2, data: PixelData::Nv12(vec![1; 10], Nv12Color::Bt709Limited), path: "short_uv.mp4".into() };
         assert!(super::nv12_plane_slices(&short_uv).is_none());
         assert!(super::nv12_plane_slices(&ok_rgba).is_none());
+    }
+
+    #[test]
+    fn swapchain_state_recovers_after_cooldown_and_prevents_retry_storms() {
+        use super::{decide_outdated_reconfigure, SwapchainState};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let (reconf1, s1) = decide_outdated_reconfigure(SwapchainState::Ready, t0);
+        assert!(reconf1, "first Outdated must reconfigure immediately");
+
+        // Immediate retry inside cooldown must be suppressed (no retry storm).
+        let (reconf_soon, s2) = decide_outdated_reconfigure(s1, t0 + Duration::from_millis(50));
+        assert!(!reconf_soon);
+        assert_eq!(s2, s1);
+
+        // Once cooldown elapses, a subsequent Outdated must reconfigure again
+        // (regression guard against the old one-shot boolean freeze latch).
+        let t1 = t0 + Duration::from_millis(300);
+        let (reconf2, s3) = decide_outdated_reconfigure(s2, t1);
+        assert!(reconf2, "Outdated after cooldown must recover");
+        let (reconf_backoff, _) = decide_outdated_reconfigure(s3, t1 + Duration::from_millis(300));
+        assert!(!reconf_backoff, "exponential backoff must widen to 500ms on streak 2");
+        let (reconf3, _) = decide_outdated_reconfigure(s3, t1 + Duration::from_millis(600));
+        assert!(reconf3, "Outdated after second backoff must still recover");
     }
 }

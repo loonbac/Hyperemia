@@ -12,11 +12,15 @@ use crate::modules::decode_image::{DecodedImage, Nv12Color, PixelData};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+/// Maximum bytes retained from ffmpeg stderr for failure diagnostics (drained
+/// continuously so a chatty stderr never fills the 64 KiB OS pipe and stalls ffmpeg).
+const STDERR_TAIL_CAP: usize = 4096;
 
 /// Maximum longest side after scaling (yuv420/nv12 output is kept even-sized).
 pub const MAX_LONG_SIDE: u32 = 1920;
@@ -270,6 +274,52 @@ pub fn scale_dims(width: u32, height: u32, max_side: u32) -> (u32, u32) {
 struct ReaderState {
     child: Option<Child>,
     thread: Option<JoinHandle<()>>,
+    stderr_thread: Option<JoinHandle<()>>,
+}
+
+/// Bounded ring-like tail of ffmpeg stderr bytes so continuous draining never
+/// grows unboundedly in memory while preserving recent diagnostic context.
+struct StderrTail {
+    buf: Vec<u8>,
+}
+
+impl StderrTail {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.len() >= STDERR_TAIL_CAP {
+            self.buf.clear();
+            self.buf.extend_from_slice(&chunk[chunk.len() - STDERR_TAIL_CAP..]);
+            return;
+        }
+        let excess = (self.buf.len() + chunk.len()).saturating_sub(STDERR_TAIL_CAP);
+        if excess > 0 {
+            self.buf.drain(..excess);
+        }
+        self.buf.extend_from_slice(chunk);
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf).trim().to_string()
+    }
+}
+
+fn drain_stderr_loop(mut r: impl Read, tail: Arc<Mutex<StderrTail>>) {
+    let mut tmp = [0u8; 1024];
+    loop {
+        match r.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Ok(mut g) = tail.lock() {
+                    g.push(&tmp[..n]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 enum OpenFailure {
@@ -306,6 +356,8 @@ pub struct VideoSource {
     recycle_tx: SyncSender<Vec<u8>>,
     state: ReaderState,
     reader_done: Arc<AtomicBool>,
+    pipe_bytes: Arc<AtomicU64>,
+    pipe_frames: Arc<AtomicU64>,
 }
 
 impl VideoSource {
@@ -362,6 +414,18 @@ impl VideoSource {
             .take()
             .ok_or_else(|| OpenFailure::Fatal("ffmpeg stdout unavailable".to_string()))?;
         let stderr = child.stderr.take();
+        let stderr_tail = Arc::new(Mutex::new(StderrTail::new()));
+        let stderr_thread = if let Some(se) = stderr {
+            let tail_clone = Arc::clone(&stderr_tail);
+            Some(
+                std::thread::Builder::new()
+                    .name("hyperemia-ffmpeg-stderr".into())
+                    .spawn(move || drain_stderr_loop(se, tail_clone))
+                    .map_err(|e| OpenFailure::Fatal(format!("cannot spawn stderr drainer: {e}")))?,
+            )
+        } else {
+            None
+        };
         let (tx, rx) = mpsc::sync_channel::<DecodedImage>(QUEUE_CAP);
         let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(RECYCLE_CAP);
         let frame_size = nv12_frame_size(width, height);
@@ -369,10 +433,26 @@ impl VideoSource {
         let reader_label = label.clone();
         let reader_done = Arc::new(AtomicBool::new(false));
         let done_flag = Arc::clone(&reader_done);
+        let pipe_bytes = Arc::new(AtomicU64::new(0));
+        let pipe_frames = Arc::new(AtomicU64::new(0));
+        let reader_bytes = Arc::clone(&pipe_bytes);
+        let reader_frames = Arc::clone(&pipe_frames);
         let thread = std::thread::Builder::new()
             .name("hyperemia-video-reader".into())
             .spawn(move || {
-                reader_loop(stdout, stderr, tx, recycle_rx, width, height, frame_size, color, reader_label);
+                reader_loop(
+                    stdout,
+                    stderr_tail,
+                    tx,
+                    recycle_rx,
+                    width,
+                    height,
+                    frame_size,
+                    color,
+                    reader_label,
+                    reader_bytes,
+                    reader_frames,
+                );
                 done_flag.store(true, Ordering::Release);
             })
             .map_err(|e| OpenFailure::Fatal(format!("cannot spawn video reader: {e}")))?;
@@ -384,8 +464,10 @@ impl VideoSource {
             frame_size,
             rx: Some(rx),
             recycle_tx,
-            state: ReaderState { child: Some(child), thread: Some(thread) },
+            state: ReaderState { child: Some(child), thread: Some(thread), stderr_thread },
             reader_done,
+            pipe_bytes,
+            pipe_frames,
         };
         let first = match source.rx.as_ref().unwrap().recv_timeout(first_frame_timeout(backend)) {
             Ok(frame) => frame,
@@ -413,6 +495,14 @@ impl VideoSource {
     /// frame stays frozen in the renderer.
     pub fn is_finished(&self) -> bool {
         self.reader_done.load(Ordering::Acquire)
+    }
+
+    /// Cumulative `(bytes_read, frames_read)` consumed from the ffmpeg stdout pipe.
+    pub fn pipe_stats(&self) -> (u64, u64) {
+        (
+            self.pipe_bytes.load(Ordering::Relaxed),
+            self.pipe_frames.load(Ordering::Relaxed),
+        )
     }
 
     /// Non-blocking: pop at most ONE pending frame. Popping one frame per
@@ -445,13 +535,16 @@ impl Drop for VideoSource {
         if let Some(thread) = self.state.thread.take() {
             let _ = thread.join();
         }
+        if let Some(stderr_thread) = self.state.stderr_thread.take() {
+            let _ = stderr_thread.join();
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn reader_loop(
     mut stdout: impl Read,
-    mut stderr: Option<impl Read + Send>,
+    stderr_tail: Arc<Mutex<StderrTail>>,
     tx: SyncSender<DecodedImage>,
     recycle_rx: Receiver<Vec<u8>>,
     width: u32,
@@ -459,6 +552,8 @@ fn reader_loop(
     frame_size: usize,
     color: Nv12Color,
     label: String,
+    pipe_bytes: Arc<AtomicU64>,
+    pipe_frames: Arc<AtomicU64>,
 ) {
     let debug = std::env::var("HYPEREMIA_DEBUG").ok().as_deref() == Some("1");
     loop {
@@ -467,23 +562,16 @@ fn reader_loop(
             .ok()
             .filter(|b| b.len() == frame_size)
             .unwrap_or_else(|| vec![0u8; frame_size]);
-        if let Err(e) = read_exact_or_eof(&mut stdout, &mut buf) {
+        if let Err(e) = read_exact_or_eof(&mut stdout, &mut buf, &pipe_bytes) {
             if debug {
-                let mut err = String::new();
-                if let Some(se) = stderr.as_mut() {
-                    let mut tmp = [0u8; 1024];
-                    while let Ok(n) = se.read(&mut tmp) {
-                        if n == 0 { break; }
-                        err.push_str(&String::from_utf8_lossy(&tmp[..n]));
-                    }
-                }
+                let err = stderr_tail.lock().map(|g| g.text()).unwrap_or_default();
                 eprintln!(
-                    "hyperemia[debug] video reader stopped for {label}: {e}; stderr={}",
-                    err.trim()
+                    "hyperemia[debug] video reader stopped for {label}: {e}; stderr={err}"
                 );
             }
             return;
         }
+        pipe_frames.fetch_add(1, Ordering::Relaxed);
         let frame = DecodedImage {
             width,
             height,
@@ -496,12 +584,15 @@ fn reader_loop(
     }
 }
 
-fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> Result<(), String> {
+fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8], pipe_bytes: &AtomicU64) -> Result<(), String> {
     let mut filled = 0;
     while filled < buf.len() {
         match r.read(&mut buf[filled..]) {
             Ok(0) => return Err(format!("EOF after {filled}/{} bytes", buf.len())),
-            Ok(n) => filled += n,
+            Ok(n) => {
+                filled += n;
+                pipe_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.to_string()),
         }
@@ -641,8 +732,10 @@ mod tests {
             frame_size,
             rx: Some(rx),
             recycle_tx,
-            state: ReaderState { child: None, thread: None },
+            state: ReaderState { child: None, thread: None, stderr_thread: None },
             reader_done: Arc::new(AtomicBool::new(false)),
+            pipe_bytes: Arc::new(AtomicU64::new(0)),
+            pipe_frames: Arc::new(AtomicU64::new(0)),
         };
         let f1 = src.poll_next().expect("first frame");
         let PixelData::Nv12(ref b1, _) = f1.data else { panic!("expected nv12") };
@@ -712,8 +805,10 @@ mod tests {
             frame_size: nv12_frame_size(2, 2),
             rx: Some(rx),
             recycle_tx,
-            state: ReaderState { child: None, thread: None },
+            state: ReaderState { child: None, thread: None, stderr_thread: None },
             reader_done: Arc::new(AtomicBool::new(false)),
+            pipe_bytes: Arc::new(AtomicU64::new(0)),
+            pipe_frames: Arc::new(AtomicU64::new(0)),
         };
         for _ in 0..(RECYCLE_CAP + 4) {
             src.recycle_frame(DecodedImage {
@@ -724,5 +819,29 @@ mod tests {
             });
         }
         drop(src);
+    }
+
+    #[test]
+    fn stderr_drainer_consumes_large_stream_and_caps_tail() {
+        // 128 KiB exceeds Linux's 64 KiB pipe buffer; continuous drain must
+        // finish without blocking and keep only the latest STDERR_TAIL_CAP bytes.
+        let mut payload = vec![b'a'; 128 * 1024];
+        payload.extend_from_slice(b"TAIL_MARKER");
+        let tail = Arc::new(Mutex::new(StderrTail::new()));
+        drain_stderr_loop(&payload[..], Arc::clone(&tail));
+        let text = tail.lock().unwrap().text();
+        assert_eq!(text.len(), STDERR_TAIL_CAP);
+        assert!(text.ends_with("TAIL_MARKER"));
+    }
+
+    #[test]
+    fn read_exact_counts_pipe_bytes_across_frames() {
+        let data = [7u8; 18];
+        let mut cursor = &data[..];
+        let counter = AtomicU64::new(0);
+        let mut frame = vec![0u8; 6];
+        read_exact_or_eof(&mut cursor, &mut frame, &counter).unwrap();
+        read_exact_or_eof(&mut cursor, &mut frame, &counter).unwrap();
+        assert_eq!(counter.load(Ordering::Relaxed), 12);
     }
 }

@@ -23,10 +23,11 @@ revisión nativa y entrega están en el `AGENTS.md` global y no se repiten aquí
   | `blood/hyperemia/src/` | Estado explicito, efectos, easing/progreso, matematica hexagonal, seleccion | `@export` C ABI `hyperemia_*` |
   | `src/modules/blood_ffi.rs` | Unico punto FFI al cdylib Blood | `hyperemia::modules::blood_ffi::*` |
   | `src/modules/wayland_host.rs` | Superficies layer-shell por salida (`loon:blood-wallpaper`) | `WaylandHost` |
-  | `src/modules/renderer.rs` | wgpu: texturas RGBA/NV12 (Y+UV) + shader de transiciones, submit agrupado, sin loop en idle | `Renderer`, `ImageSlot`, `RenderParams` |
+  | `src/modules/renderer.rs` | wgpu: texturas RGBA/NV12 (Y+UV) + shader de transiciones, submit agrupado, recuperacion Outdated con cooldown, sin loop en idle | `Renderer`, `ImageSlot`, `RenderParams`, `RenderReport` |
   | `src/modules/decode_image.rs` | Decode png/jpeg/webp a RGBA8 y despacho de fuente (still o video NV12) | `load_rgba`, `LoadedSource`, `PixelData`, `SourceKind` |
-  | `src/modules/video_source.rs` | Video via ffmpeg pipe NV12 con fallback explicito CUDA/VAAPI/Software y pool de buffers | `VideoSource`, `DecodeBackend`, `build_ffmpeg_args` |
-  | `src/modules/ipc.rs` | Protocolo IPC por socket Unix (una linea por comando) | `parse_command`, `Command` |
+  | `src/modules/video_source.rs` | Video via ffmpeg pipe NV12 con fallback explicito CUDA/VAAPI/Software, drenado continuo de stderr, contadores de pipe y pool de buffers | `VideoSource`, `DecodeBackend`, `build_ffmpeg_args` |
+  | `src/modules/ipc.rs` | Protocolo IPC por socket Unix (una linea por comando) | `parse_command`, `parse_command_with_effects`, `Command` |
+  | `src/modules/ipc_server.rs` | Hilo dedicado IPC (<100ms), wake pipe, carga asincrona de media y reaper de video | `IpcServer`, `SharedControl`, `DaemonEvent`, `MediaReaper`, `PlaylistStep` |
   | `src/modules/playlist.rs` | Imagenes de un directorio, next/prev con wraparound (Blood) | `Playlist` |
   | `src/app/run.rs` | Arranque del daemon, modo cliente IPC, loop | `main` |
 

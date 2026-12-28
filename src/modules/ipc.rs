@@ -61,7 +61,19 @@ pub fn join_line(parts: &[String]) -> String {
     }).collect::<Vec<_>>().join(" ")
 }
 
+#[allow(dead_code)]
 pub fn parse_command(line: &str) -> Result<Command, String> {
+    parse_command_inner(line, |e| blood_ffi::effect_id_from_name(e).is_some())
+}
+
+/// Parse an IPC command validating effect names against a caller-supplied
+/// table (computed on the main thread from Blood) so background IPC threads
+/// never invoke the Blood FFI runtime directly.
+pub fn parse_command_with_effects(line: &str, valid_effects: &[&str]) -> Result<Command, String> {
+    parse_command_inner(line, |e| valid_effects.contains(&e))
+}
+
+fn parse_command_inner(line: &str, is_blood_effect: impl Fn(&str) -> bool) -> Result<Command, String> {
     let mut parts = split_line(line).into_iter();
     let verb = parts.next().ok_or("empty command")?;
     match verb.as_str() {
@@ -71,7 +83,7 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             if let Some(e) = &effect {
                 let known = e == "random"
                     || EFFECT_ALIASES.contains(&e.as_str())
-                    || blood_ffi::effect_id_from_name(e).is_some();
+                    || is_blood_effect(e);
                 if !known {
                     return Err(format!("unknown effect: {e}"));
                 }
